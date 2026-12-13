@@ -13,6 +13,7 @@ import base64
 import hashlib
 import logging
 import secrets
+import time
 from typing import TYPE_CHECKING
 
 from ..exception import SaTokenException
@@ -53,7 +54,7 @@ def _s256(verifier: str) -> str:
 class OAuth2Server:
     """授权服务端。
 
-    支持 ``authorization_code``（含 PKCE）与 ``refresh_token`` 两种授权类型。
+    支持 ``authorization_code``（含 PKCE）、``refresh_token`` 与 ``client_credentials``。
     """
 
     def __init__(
@@ -123,7 +124,7 @@ class OAuth2Server:
     ) -> AuthorizationCode:
         """用户在授权页点击「同意」之后调用。"""
         client = await self._require_client(client_id)
-        if not client.allows_redirect(redirect_uri):
+        if not redirect_uri or "#" in redirect_uri or not client.allows_redirect(redirect_uri):
             raise OAuth2Error("invalid_request", "redirect_uri 未在客户端注册列表中")
         if "authorization_code" not in client.grant_types:
             raise OAuth2Error("unauthorized_client", "客户端不支持 authorization_code")
@@ -198,6 +199,7 @@ class OAuth2Server:
         refresh_token: str,
         client_id: str,
         client_secret: str | None = None,
+        scopes: list[str] | None = None,
     ) -> TokenResponse:
         client = await self._require_client(client_id)
         self._verify_client_secret(client, client_secret)
@@ -209,16 +211,24 @@ class OAuth2Server:
         info = AccessTokenInfo.from_json(raw)
         if info is None or info.client_id != client_id:
             raise OAuth2Error("invalid_grant", "refresh_token 不属于该客户端")
+        requested = info.scopes if scopes is None else list(dict.fromkeys(scopes))
+        if any(scope not in info.scopes or scope not in client.scopes for scope in requested):
+            raise OAuth2Error("invalid_scope", "刷新范围必须在原授权和当前客户端范围内")
 
         # 原子消费并轮转：并发刷新时只能有一个请求成功。
+        started = time.monotonic()
+        remaining = await self._storage.ttl(key)
         if not await self._storage.compare_and_delete(key, raw):
             raise OAuth2Error("invalid_grant", "refresh_token 已被使用")
         try:
             response = await self._issue_tokens(
-                client_id=client_id, login_id=info.login_id, scopes=info.scopes
+                client_id=client_id, login_id=info.login_id, scopes=requested
             )
         except Exception:
-            await self._storage.set(key, raw, self.refresh_token_timeout)
+            # 故障回滚不能重置原凭证的完整有效期，也不能覆盖新写入的值。
+            ttl = remaining - int(time.monotonic() - started) if remaining > 0 else remaining
+            if remaining == -1 or ttl > 0:
+                await self._storage.set_if_absent(key, raw, ttl)
             raise
         try:
             await self._storage.delete(self._key("access", info.access_token))
@@ -268,19 +278,25 @@ class OAuth2Server:
             scope=" ".join(requested),
         )
 
-    async def introspect(self, access_token: str) -> dict[str, object]:
-        """返回适合 RFC 7662 introspection 端点的结果。"""
+    async def introspect(
+        self, access_token: str, *, client_id: str | None = None
+    ) -> dict[str, object]:
+        """HTTP 适配器传入已认证客户端 ID；未指定时供可信服务端内部查询。"""
         raw = await self._storage.get(self._key("access", access_token))
         info = AccessTokenInfo.from_json(raw) if raw else None
-        if info is None:
+        if info is None or (client_id is not None and info.client_id != client_id):
             return {"active": False}
-        return {
+        result: dict[str, object] = {
             "active": True,
             "client_id": info.client_id,
             "sub": info.login_id,
             "scope": " ".join(info.scopes),
             "token_type": "Bearer",
+            "iat": info.create_time // 1000,
         }
+        if info.expires_in > 0:
+            result["exp"] = info.create_time // 1000 + info.expires_in
+        return result
 
     async def _issue_tokens(
         self,
@@ -302,9 +318,13 @@ class OAuth2Server:
         await self._storage.set(
             self._key("access", access_token), info.to_json(), self.access_token_timeout
         )
-        await self._storage.set(
-            self._key("refresh", refresh_token), info.to_json(), self.refresh_token_timeout
-        )
+        try:
+            await self._storage.set(
+                self._key("refresh", refresh_token), info.to_json(), self.refresh_token_timeout
+            )
+        except Exception:
+            await self._storage.delete(self._key("access", access_token))
+            raise
         return TokenResponse(
             access_token=access_token,
             refresh_token=refresh_token,
@@ -327,7 +347,7 @@ class OAuth2Server:
             raise OAuth2Error("insufficient_scope", f"缺少 scope: {scope}")
         return info
 
-    async def revoke_token(self, token: str) -> bool:
+    async def revoke_token(self, token: str, *, client_id: str | None = None) -> bool:
         """吊销 access_token 或 refresh_token，并一并作废配对的另一张凭证。"""
         revoked = False
         for suffix in ("access", "refresh"):
@@ -336,7 +356,10 @@ class OAuth2Server:
             if raw is None:
                 continue
             info = AccessTokenInfo.from_json(raw)
-            await self._storage.delete(key)
+            if client_id is not None and (info is None or info.client_id != client_id):
+                continue
+            if not await self._storage.compare_and_delete(key, raw):
+                continue
             revoked = True
             if info is None:
                 continue
@@ -381,8 +404,8 @@ class OAuth2Server:
     def _verify_client_secret(client: OAuth2Client, client_secret: str | None) -> None:
         if client.is_public:
             return
-        if not client_secret or not secrets.compare_digest(
-            client.client_secret or "", client_secret
+        if not isinstance(client_secret, str) or not secrets.compare_digest(
+            (client.client_secret or "").encode(), client_secret.encode()
         ):
             raise OAuth2Error("invalid_client", "client_secret 不正确")
 
@@ -398,11 +421,11 @@ class OAuth2Server:
     def _verify_pkce(self, code: AuthorizationCode, code_verifier: str | None) -> None:
         if not code.code_challenge:
             return
-        if not code_verifier:
+        if not isinstance(code_verifier, str) or not code_verifier or not code_verifier.isascii():
             raise OAuth2Error("invalid_grant", "缺少 code_verifier")
         self._check_pkce_method(code.code_challenge_method)
         expected = code_verifier if code.code_challenge_method == "plain" else _s256(code_verifier)
-        if not secrets.compare_digest(expected, code.code_challenge):
+        if not secrets.compare_digest(expected.encode(), code.code_challenge.encode()):
             raise OAuth2Error("invalid_grant", "code_verifier 校验失败")
 
 

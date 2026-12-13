@@ -137,6 +137,9 @@ class SessionData:
     data: dict[str, Any] = field(default_factory=dict)
     terminal_list: list[TerminalInfo] = field(default_factory=list)
     history_terminal_count: int = 0
+    # 仅独立会话使用。相同业务 ID 被重建时，旧把手不能合并进新会话。
+    generation: str | None = None
+    write_timeout: int | None = None
 
     def to_json(self) -> str:
         payload = {
@@ -146,6 +149,8 @@ class SessionData:
             "terminal_list": [terminal.to_dict() for terminal in self.terminal_list],
             "history_terminal_count": self.history_terminal_count,
         }
+        if self.generation is not None:
+            payload.update(generation=self.generation, write_timeout=self.write_timeout)
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
@@ -178,6 +183,8 @@ class SessionData:
             ),
             data=data if isinstance(data, dict) else {},
             terminal_list=terminals,
+            generation=payload.get("generation"),
+            write_timeout=payload.get("write_timeout"),
             history_terminal_count=(
                 history_count
                 if isinstance(history_count, int) and not isinstance(history_count, bool)

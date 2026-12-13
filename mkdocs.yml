@@ -1,0 +1,14 @@
+site_name: sa-token-python 中文文档
+site_description: Python 有状态认证、权限与会话管理
+repo_url: https://github.com/Star-yb/sa-token-python
+site_dir: build/docs
+theme:
+  name: mkdocs
+  locale: zh_CN
+nav:
+  - 入门: index.md
+  - 会话与设备: sessions.md
+  - Web 框架: frameworks.md
+  - OAuth2、第三方登录与 SSO: identity.md
+  - 分布式部署: deployment.md
+  - 测试与性能: development.md

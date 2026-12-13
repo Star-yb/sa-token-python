@@ -307,6 +307,31 @@ class StpUtil:
     async def delete_session(login_id: Any) -> None:
         await StpUtil.logic().delete_session(login_id)
 
+    @staticmethod
+    async def create_anonymous_session(*, timeout: int = 1800) -> SaSession:
+        return await StpUtil.logic().create_anonymous_session(timeout=timeout)
+
+    @staticmethod
+    async def get_anonymous_session(session_id: str) -> SaSession | None:
+        return await StpUtil.logic().get_anonymous_session(session_id)
+
+    @staticmethod
+    async def delete_anonymous_session(session_id: str) -> None:
+        await StpUtil.logic().delete_anonymous_session(session_id)
+
+    @staticmethod
+    async def get_custom_session(
+        session_id: str, *, namespace: str = "default",
+        create: bool = True, timeout: int | None = None,
+    ) -> SaSession | None:
+        return await StpUtil.logic().get_custom_session(
+            session_id, namespace=namespace, create=create, timeout=timeout
+        )
+
+    @staticmethod
+    async def delete_custom_session(session_id: str, *, namespace: str = "default") -> None:
+        await StpUtil.logic().delete_custom_session(session_id, namespace=namespace)
+
     # 封禁 -----------------------------------------------------------------
 
     @staticmethod

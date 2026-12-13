@@ -17,3 +17,17 @@
 - 增加可选设备 ID、显式设备信任、近期登录历史和按设备查询/下线，同步适配刷新、WebSocket、事件及同步 API。
 - 接入 Django Ninja 同步和异步原生认证、权限、角色、服务封禁、二级认证和 OpenAPI；FastAPI、Django、DRF 和 Ninja 共用已校验设备信息。
 - 更新 README、FastAPI 示例和 CI。uv 隔离环境全量测试 292 项通过，1 条第三方弃用警告；旧版框架组合（含 Ninja 1.3）43 项通过。FastAPI 双设备示例、Ruff 和 git diff --check 通过。Redis 由 fakeredis 模拟。
+
+第四轮：独立会话、跨进程下线与异步框架
+
+- 增加匿名和命名空间自定义 Session、快照刷新、剩余时间、写入续期和同名重建隔离，补齐同步入口。
+- 实现 RedisOfflineBridge，支持按账号体系和设备传递下线通知、过滤回环、断线重订阅和生命周期清理。CI 增加 Redis 7 集成任务。
+- 适配 Sanic、Litestar、aiohttp，更新 README，新增 MkDocs 中文文档站和核心性能基准脚本。
+- uv 隔离环境全量 313 项通过，1 条 Starlette 弃用警告；旧版新框架 3 项、redis-py 5.x 组合 18 项通过。Ruff、git diff --check 和文档严格构建通过，内存基准每项实测 1000 次。本地 Redis 使用 fakeredis，真实 Redis 待 CI 验证。
+
+第五轮：OAuth2、SSO、第三方登录与部署
+
+- 统一 FastAPI / Django 同步和异步 OAuth2 端点，支持 Basic 认证、客户端范围内省与吊销、刷新缩权和写入失败回滚。
+- SSO 支持设备 ID、统一登出失效未消费票据、异步派发和通知结果；新增可选 social 登录模块、GitHub 预设、浏览器绑定、S256 PKCE 与业务账号映射。
+- 增加 Prometheus 事件计数、就绪检查和 FastAPI 生产部署示例，同步更新 README、中文文档、可选依赖及 CI。
+- uv 全量测试 338 项通过，1 条第三方弃用警告；旧版 Django / FastAPI / HTTPX / redis-py 组合 32 项通过。Ruff、锁文件、Git 补丁、MkDocs 严格构建、wheel 打包及无额外依赖导入通过。第三方登录和 Redis 使用模拟服务，未部署或发布。

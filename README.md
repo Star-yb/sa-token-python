@@ -16,16 +16,11 @@
 
 同族实现：[sa-token-go](https://github.com/sa-tokens/sa-token-go) · [sa-token-rust](https://github.com/sa-tokens/sa-token-rust) · [xlt-token](https://github.com/xiaoLangtou/xlt-token)（Node.js）
 
-**核心不依赖任何 Web 框架。** 脚本、定时任务、gRPC、FastAPI、Flask、Django 共用同一套登录 / 踢人 / 权限语义。
+**核心无强制第三方依赖。** 脚本、定时任务、gRPC 和 Web 服务共用一套登录、权限与下线逻辑。项目受 Java Sa-Token 启发，不要求 JVM，也不承诺与其他语言实现共享存储格式。
 
-```python
-token = await StpUtil.login(user_id)
-```
+[快速开始](#快速开始原生无-web-框架) · [中文文档](docs/index.md) · [会话与设备](docs/sessions.md) · [框架接入](docs/frameworks.md) · [第三方登录与授权](docs/identity.md) · [分布式部署](docs/deployment.md) · [性能基准](docs/development.md)
 
-<p align="center">
-  <img src="docs/community.png" alt="加入讨论群" width="220" />
-</p>
-<p align="center">扫码加入讨论群</p>
+`login(user_id)` 接收的是**已经由业务系统验证的账号 ID**，不负责验证账号密码。客户端通常通过 `Authorization: Bearer <token>` 访问受保护接口。
 
 ---
 
@@ -38,14 +33,16 @@ token = await StpUtil.login(user_id)
 - 🧯 **防重放** — 服务端 Nonce、Refresh family 重放检测、Temp Token 原子消费
 - 🚫 **封禁** — 临时 / 永久，按服务、按等级
 - 🔒 **二级认证** — 已登录仍需短时确认，适合支付、改密
-- 💾 **Session** — 账号级与 Token 级 KV 会话
+- 💾 **Session** — 账号、Token、匿名访客、按命名空间隔离的自定义会话
 - 🎨 **Token 风格** — uuid / random / hash / timestamp / tik / 有状态 JWT
 - 📦 **存储可插拔** — Memory（开发）/ Redis（生产）/ 自定义 `SaStorage`
 - 🎧 **事件** — 登录、登出、踢人、封禁等，载荷只带 token 指纹
-- 🌐 **框架适配** — FastAPI / Starlette、Django WSGI / ASGI、DRF、Django Ninja、Flask
-- 🎫 **OAuth2** — 授权码 + PKCE + client_credentials + introspection + 吊销
-- 🔑 **SSO** — 一次性 ticket、HMAC 签名与统一登出
-- 👥 **在线用户** — FastAPI WebSocket 鉴权、按设备推送、踢人即断连
+- 🌐 **框架适配** — FastAPI / Starlette、Django WSGI / ASGI、DRF、Django Ninja、Flask、Sanic、Litestar、aiohttp
+- 🎫 **OAuth2** — FastAPI / Django 协议端点、授权码 + PKCE、客户端凭证、刷新、内省与吊销
+- 🔑 **SSO** — 一次性 ticket、HMAC 签名、统一登出与通知结果
+- **第三方登录** — GitHub 预设与自定义 OAuth2 提供方，通过业务回调关联本地账号
+- **可观测性** — Prometheus 事件计数、权限决策结果、存储和下线桥就绪检查
+- 👥 **在线用户** — WebSocket 鉴权、本地推送、Redis Pub/Sub 跨 worker 定向下线
 
 ---
 
@@ -54,16 +51,17 @@ token = await StpUtil.login(user_id)
 Python 3.10+。导入名为 `sa_token`。
 
 ```bash
-pip install sa-token-python                     # 核心 + FastAPI / Flask / Django 适配代码
+pip install sa-token-python                     # 核心 + 全部适配代码
 pip install "sa-token-python[redis]"            # Redis 存储
 pip install "sa-token-python[jwt]"              # JWT token 风格
+pip install "sa-token-python[social]"           # 第三方 OAuth2 登录（HTTPX）
 ```
 
-默认安装包含各框架的适配代码。FastAPI、Flask、Django、Starlette、Django REST Framework 和 Django Ninja 按需自行安装，例如 `pip install fastapi`。核心包不会自动安装 Web 框架。
+请在项目虚拟环境中安装。各框架按需安装，例如 `uv add sa-token-python fastapi`。核心包不会自动安装 Web 框架。
 
-Redis 与 PyJWT 仍通过 extras 安装，也可组合为 `"sa-token-python[redis,jwt]"`。
+可选依赖可以组合安装，例如 `uv add "sa-token-python[redis,jwt,social]"`。
 
-从源码安装：
+本文档跟随仓库主分支。若已发布版本尚未包含某项 API，可在本地克隆目录中执行 `uv sync --extra dev`，或直接从源码安装：
 
 ```bash
 pip install "git+https://github.com/Star-yb/sa-token-python.git"
@@ -98,14 +96,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-```python
-from sa_token.storage import MemoryStorage, RedisStorage
+`build()` 默认设置 `StpUtil` 使用的全局 Manager，每个进程通常只在启动时构建一次。
+需要隔离多个实例时使用 `.as_global(False).build()`，通过 `manager.stp()` 调用。
+内存存储仅适合单进程；多进程见[存储](#存储)和[分布式部署](docs/deployment.md)。
 
-SaToken.builder().storage(MemoryStorage()).timeout(7200).build()
-SaToken.builder().storage(RedisStorage.from_url("redis://127.0.0.1:6379/0")).timeout(7200).build()
-```
-
-被踢之后拿到的是明确原因，而不是笼统的「未登录」：
+在上例的 `main()` 中，踢人后可读取具体原因：
 
 ```python
 from sa_token import NotLoginException, NotLoginType
@@ -235,12 +230,56 @@ await StpUtil.check_role(1000, "admin")
 
 已有 RBAC 表时，实现 `StpInterface`（`get_permission_list` / `get_role_list`），不要把权限再抄一份进 Redis。
 
-### Session / 封禁 / 二级认证
+### Session
+
+账号 Session 由同一账号的各终端共享；Token Session 只属于一次登录。账号 Session 还维护在线终端索引，不能当作永久用户资料库。
 
 ```python
-session = await StpUtil.get_session(1000)
-await session.set("nickname", "alice")
+token = await StpUtil.login(1000, device="web")
+account = await StpUtil.get_session(1000)
+await account.set("nickname", "alice")
+terminal = await StpUtil.get_token_session(token)  # 登录失效时为 None
+if terminal is not None:
+    await terminal.set("locale", "zh-CN")
+```
 
+**匿名 Session** 适合访客购物车等未登录场景。由服务端创建随机 ID，应用负责用独立 Cookie 保存和回传该 ID。查找未知 ID 只返回 `None`，不会据此创建会话。
+
+```python
+guest = await StpUtil.create_anonymous_session(timeout=1800)
+await guest.set("items", ["book"])
+guest_id = guest.id
+
+# 后续请求
+previous = await StpUtil.get_anonymous_session(guest_id)
+if previous is not None:
+    items = await previous.get_typed("items", list, [])
+    # 业务确认已完成迁移后再清理
+    await StpUtil.delete_anonymous_session(guest_id)
+```
+
+**自定义 Session** 由业务指定 ID。不同 `namespace` 和 `login_type` 的数据相互隔离。业务需自行校验访问权限，不要把任意客户端输入直接当作可访问的业务键。
+
+```python
+draft = await StpUtil.get_custom_session("42:report", namespace="draft", timeout=3600)
+await draft.update({"title": "周报", "revision": 1})
+saved = await StpUtil.get_custom_session("42:report", namespace="draft", create=False)
+if saved is not None and await saved.refresh():
+    title = await saved.get("title")
+    remaining = await saved.get_timeout()
+await StpUtil.delete_custom_session("42:report", namespace="draft")
+```
+
+- 匿名会话默认 1800 秒；自定义会话默认 `namespace="default"`，时长取全局 `timeout`。命名空间不能为空或包含 `:`。
+- 两种独立会话只在创建时确定时长，写入时按原时长续期，读取不续期。`get_timeout()` 返回剩余秒数，`-1` 永久，`-2` 已失效。
+- `SaSession` 读取本地快照。`refresh()` 成功才表示已更新；不同请求各自获取对象，保存时通过 CAS 合并不同字段的修改。已删除、过期或被同名重建的独立会话无法通过旧对象写回。
+- 匿名 ID 不是登录 Token，独立会话不会随账号登出自动清除。更多示例见[会话与设备](docs/sessions.md)。
+
+### 封禁与二级认证
+
+以下是独立操作示例；封禁后的账号需先解封才能继续正常登录。
+
+```python
 await StpUtil.disable(1000, seconds=3600)                   # 临时
 await StpUtil.disable(1000, seconds=-1)                     # 永久
 await StpUtil.disable(1000, 3600, service="comment", level=2)
@@ -393,12 +432,12 @@ app.add_middleware(SaTokenMiddleware, path_auth=path_auth)
 
 ## FastAPI（主要适配框架）
 
-各框架统一用注解鉴权。FastAPI 的标准写法与 Flask / Django 相同：
+FastAPI 可以使用与 Flask / Django 相同的装饰器，也可以使用依赖注入。以下登录示例只演示签发步骤，实际接入时请从业务认证结果中获取 `user_id`。
 
 ```python
 from fastapi import FastAPI, Response
 from sa_token import SaToken, StpUtil
-from sa_token.storage import MemoryStorage, RedisStorage
+from sa_token.storage import MemoryStorage
 from sa_token.integration.fastapi import SaTokenFastAPI, set_token_cookie
 
 SaToken.builder().storage(MemoryStorage()).set_option(is_write_cookie=True).build()
@@ -514,12 +553,11 @@ Flask 没有事件循环，用 `StpUtilSync`。鉴权与 FastAPI、Django 一样
 ```python
 from flask import Flask
 from sa_token import SaToken
-from sa_token.storage import MemoryStorage, RedisStorage
+from sa_token.storage import MemoryStorage
 from sa_token.integration.flask import SaTokenFlask
 from sa_token.sync import StpUtilSync
 
 SaToken.builder().storage(MemoryStorage()).build()
-SaToken.builder().storage(RedisStorage.from_url("redis://127.0.0.1:6379/0")).build()
 
 app = Flask(__name__)
 sa = SaTokenFlask(app)
@@ -748,28 +786,135 @@ Django、DRF 和 Ninja 在鉴权成功后均可读取 `request.sa_login_id`、`r
 
 ---
 
-## 存储
+## Sanic、Litestar 和 aiohttp
+
+三个适配器复用同一套路径规则、Token 读取和异常状态码。先初始化 Manager 和规则，再选一个框架示例。框架由应用自行安装，例如 `uv add aiohttp`、`uv add sanic` 或 `uv add "litestar>=2.10,<3"`。
 
 ```python
 from sa_token import SaToken
-from sa_token.storage import MemoryStorage, RedisStorage
+from sa_token.adapter import PathAuthConfig
+from sa_token.storage import MemoryStorage
 
-SaToken.builder().storage(MemoryStorage()).timeout(7200).build()
-SaToken.builder().storage(RedisStorage.from_url("redis://127.0.0.1:6379/0")).timeout(7200).build()
-SaToken.builder().storage(RedisStorage.from_url("redis://:your_password@127.0.0.1:6379/0")).timeout(7200).build()
-SaToken.builder().storage(RedisStorage.from_url("redis://user:your_password@127.0.0.1:6379/1")).timeout(7200).build()
-SaToken.builder().storage(RedisStorage.from_url("rediss://:your_password@redis.example.com:6379/0")).timeout(7200).build()
+manager = SaToken.builder().storage(MemoryStorage()).build()
+rules = (
+    PathAuthConfig()
+    .ignore("/login", "/health")
+    .permission("/articles/**", "article:write", methods=["POST"])
+    .role("/admin/**", "admin")
+    .login("/**")
+)
+```
+
+### Sanic
+
+```python
+from sanic import Sanic, json
+from sa_token.integration.sanic import install_sa_token
+
+app = Sanic("example")
+install_sa_token(app, path_auth=rules)
+
+@app.get("/me")
+async def me(request):
+    return json({"id": request.ctx.sa_login_id, "device": request.ctx.sa_device_id})
+```
+
+### Litestar
+
+```python
+from litestar import Litestar, Request, get
+from litestar.middleware import DefineMiddleware
+from sa_token import SaTokenException
+from sa_token.integration.litestar import SaTokenMiddleware, sa_token_exception_handler
+
+@get("/me")
+async def me(request: Request) -> dict:
+    return {"id": request.state.sa_login_id, "device": request.state.sa_device_id}
+
+app = Litestar(
+    route_handlers=[me],
+    middleware=[DefineMiddleware(SaTokenMiddleware, path_auth=rules)],
+    exception_handlers={SaTokenException: sa_token_exception_handler},
+)
+```
+
+### aiohttp
+
+```python
+from aiohttp import web
+from sa_token.integration.aiohttp import sa_token_middleware
+
+app = web.Application(middlewares=[sa_token_middleware(path_auth=rules)])
+
+async def me(request):
+    return web.json_response({"id": request["sa_login_id"], "device": request["sa_device_id"]})
+
+app.router.add_get("/me", me)
+```
+
+省略 `path_auth` 仅解析 Token，**不强制登录**。三个入口均可传 `login_type="admin"`，与 `manager.stp("admin").login(...)` 配套。
+鉴权通过后可以读取 `sa_login_id`、`sa_login_type`、`sa_device_type`、`sa_device_id`；`sa_token` 是原始凭证，不要打印或回传。Litestar 的 `exception_handlers` 还处理路由业务代码抛出的鉴权异常。
+
+---
+
+## 存储
+
+本地单进程使用 `MemoryStorage()`。多个 worker 应连接同一 Redis，并配置相同的 `storage_key_prefix`。以下两种初始化方式**二选一**：
+
+```python
+import os
+from sa_token import SaToken
+from sa_token.storage import RedisStorage
+
+storage = RedisStorage.from_url(os.environ["REDIS_URL"])
+manager = SaToken.builder().storage(storage).timeout(7200).build()
 ```
 
 ```python
+import os
 from redis.asyncio import Redis
+from sa_token import SaToken
 from sa_token.storage import RedisStorage
 
-client = Redis(host="127.0.0.1", port=6379, db=0, password="your_password", decode_responses=True)
-SaToken.builder().storage(RedisStorage(client)).build()
+client = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+storage = RedisStorage(client)
+manager = SaToken.builder().storage(storage).set_option(storage_key_prefix="orders:prod:").build()
 ```
 
-自定义存储实现 `SaStorage`：`get` / `set` / `delete` / `expire` / `ttl` / `set_if_absent` / `compare_and_set` / `scan`。
+`REDIS_URL` 由部署环境提供，支持 `redis://` 或 `rediss://`。使用现有客户端时要求 `decode_responses=True`；`await storage.close()` 会关闭该客户端，应在全部使用方结束后执行。
+
+自定义后端实现 [SaStorage](src/sa_token/storage/base.py)。尤其要保证 `set_if_absent`、`compare_and_set`、`compare_and_delete` 原子执行，不能用分开的读取和写入代替。TTL 单位为秒。
+
+### Redis Pub/Sub 跨进程下线
+
+共享 Redis 已能让各节点在下一次请求时读到相同登录状态。要让其他进程主动关闭已连接的 WebSocket，还需要在**每个 worker** 的生命周期中启动事件桥。以下延续第二种初始化方式：
+
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from sa_token.online import OnlineManager, RedisOfflineBridge
+
+async def close_socket(ws):
+    await ws.close(code=1008)
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.online = OnlineManager(manager, closer=close_socket)
+    try:
+        async with RedisOfflineBridge(manager, client):
+            yield
+    finally:
+        await storage.close()
+
+app = FastAPI(lifespan=lifespan)
+```
+
+握手后通过 `app.state.online.register(...)` 登记本地连接，传入已校验的 `device` 和 `device_id`。退出时在 `finally` 中 `unregister`。完整实现见[分布式部署](docs/deployment.md)。
+
+- `start()` 等待订阅确认，`aclose()` 注销监听器、停止订阅，保留共享 Redis 客户端。也可用上例的异步上下文管理器。
+- 默认频道为 `<storage_key_prefix>offline:v1`，可显式指定 `channel=`。Redis 数据库编号不隔离 Pub/Sub，多个环境必须区分频道。
+- 广播 `LOGOUT`、`KICKOUT`、`REPLACED`，按账号体系、账号和设备断连。单 Token 登出也用于刷新轮转，因此不会广播此类登出。远端事件标记 `remote=True`，不会回传。
+- Pub/Sub 只做实时通知，断线期间的事件不会补发。心跳及敏感业务操作仍应校验登录状态。普通消息推送只覆盖本地连接。
 
 ---
 
@@ -799,51 +944,95 @@ SaToken.builder().storage(MemoryStorage()).on(Event.ALL, on_event).build()
 
 事件包括 `LOGIN` / `LOGOUT` / `KICKOUT` / `REPLACED` / `DISABLE` / `UNTIE` / `RENEW` 等。载荷只有 token 指纹，不会把原始 token 打进日志。监听器异常不影响主流程。
 
+### 可观测性与就绪检查
+
+```python
+from sa_token.observability import SaTokenMetrics, check_readiness
+
+metrics = SaTokenMetrics(manager)  # 在应用启动时绑定一次
+checks = await check_readiness(manager, timeout=1.0)
+text = metrics.prometheus()
+metrics.close()                   # 应用退出时解除监听
+```
+
+使用 Redis 下线桥时传入 `bridge=bridge`。`checks["ready"]` 为假时就绪接口应返回 503，存活检查不依赖后端。指标仅包含固定的事件、来源和结果标签，权限/角色检查区分 `allowed` 和 `denied`。每个进程独立计数，跨进程统计业务操作时筛选 `source="local"`。
+
+[FastAPI 生产示例](examples/production/main.py) 包含每个 worker 的 Redis 初始化、资源关闭、`/livez`、`/readyz` 及要求 `metrics:read` 权限的 `/internal/metrics`。见[部署指南](docs/deployment.md)。
+
 ---
 
 ## 扩展模块
 
 全部框架无关，可在单测里不起 HTTP 服务跑通。
 
-**OAuth2**（授权码 + PKCE + 原子 refresh 轮转 + client_credentials）：
+### OAuth2 授权服务端
+
+让其他应用在用户授权后访问你的服务。下例演示公开客户端使用 PKCE；实际部署中授权页由业务系统负责，授权码只在用户同意后签发。
 
 ```python
 from sa_token.oauth2 import OAuth2Client, OAuth2Server, generate_pkce_pair
 
 server = OAuth2Server(manager)
+callback = "https://app.example/callback"
 await server.register_client(OAuth2Client(
     client_id="web-app",
-    client_secret="secret",
-    redirect_uris=["https://app.example/callback"],
+    redirect_uris=[callback],
     scopes=["read"],
 ))
+verifier, challenge = generate_pkce_pair()
 code = await server.create_authorization_code(
-    client_id="web-app", login_id="10001", redirect_uri="https://app.example/callback",
+    client_id="web-app", login_id="10001", redirect_uri=callback, code_challenge=challenge,
 )
 tokens = await server.exchange_code_for_token(
-    code=code.code, client_id="web-app", client_secret="secret",
+    code=code.code, client_id="web-app", redirect_uri=callback, code_verifier=verifier,
 )
 ```
 
-FastAPI 可直接挂载标准 `/token`、`/introspect`、`/revoke`：
+FastAPI 和 Django 使用同一套 `POST /oauth2/token`、`/oauth2/introspect`、`/oauth2/revoke` 处理逻辑。选择对应框架挂载：
 
 ```python
 from sa_token.integration.fastapi_oauth2 import create_oauth2_router
 
-app.include_router(create_oauth2_router(server))
+app.include_router(create_oauth2_router(server))  # FastAPI
 ```
 
-授权页是否同意属于业务决策，不会由库自动放行；用户确认后调用
-`authorization_redirect`。
+```python
+from django.urls import include, path
+from sa_token.integration.django_oauth2 import create_oauth2_urlpatterns
 
-**SSO**：配置 `SsoConfig(secret_key="...")` 后使用
-`create_signed_ticket` / `validate_ticket(..., signature=...)`；ticket 一次性且绑定
-service。`SsoServer.logout` 返回待通知客户端列表，HTTP 或消息队列由应用选择。
+urlpatterns = [
+    path("oauth2/", include(create_oauth2_urlpatterns(server))),  # ASGI 可加 asynchronous=True
+]
+```
 
-**在线用户 / WebSocket**：`OnlineManager` 支持心跳、按用户或设备推送、按设备
-断开和过期连接清理。通过 `StpUtil.kickout` / `replaced` 触发核心事件时，本进程
-连接会自动关闭。跨 worker 的连接对象不能放进 Redis，跨进程广播需由部署层接入
-Redis Pub/Sub 或消息总线。
+客户端使用 HTTP Basic 或请求体认证，不能混用。HTTP 内省只允许机密客户端查询自己的访问令牌，吊销也限定在自己的令牌范围内。刷新时可传 `scope` 缩小权限范围。用户同意后，FastAPI 可用 `authorization_redirect`，Django 可用 `authorization_location` 构造跳转。详见[授权指南](docs/identity.md)。
+
+### 第三方登录
+
+如果要让用户通过 GitHub 登录你的应用，使用客户端模块 `sa_token.social`，不需要自己部署 OAuth2 授权服务器。
+
+```python
+import os
+from sa_token.social import OAuthProvider, SocialLogin
+
+github = SocialLogin(manager, OAuthProvider.github(
+    client_id=os.environ["GITHUB_CLIENT_ID"],
+    client_secret=os.environ["GITHUB_CLIENT_SECRET"],
+    redirect_uri="https://app.example/auth/github/callback",
+))
+start = await github.begin()
+```
+
+重定向到 `start.url`，将 `start.browser_key` 写入独立的 Secure、HttpOnly、SameSite=Lax Cookie。回调由 `github.login()` 验证一次性状态和浏览器绑定，调用业务 `resolve` 将 `(provider, subject)` 映射为本地账号。未绑定账号不会自动注册或按邮箱合并。参见 [FastAPI / Django 回调示例](docs/identity.md)。
+
+### SSO 统一登出
+
+配置 `SsoConfig(allowed_services=[...], secret_key=...)` 后使用 `create_signed_ticket` 和 `validate_ticket(..., signature=...)`。`SsoClient.login_by_ticket` 可同时指定 `device` 和 `device_id`。
+
+`await server.logout(login_id)` 返回待通知的服务清单，并使当前批次的未使用票据失效。也可改用 `await server.logout_and_notify(login_id, handlers, timeout=5)` 将通知交给显式注册的异步处理器；返回值的 `succeeded` 和 `failed` 分别列出成功与失败的服务。两种入口二选一。
+
+**在线用户 / WebSocket**：`OnlineManager` 支持心跳、按用户或设备推送、定向断连和过期连接清理。
+连接对象只保存在本进程。跨 worker 通知可接入 [RedisOfflineBridge](docs/deployment.md)。
 
 ---
 
@@ -873,16 +1062,30 @@ src/sa_token/
 ├── stp_util.py           # 异步静态门面
 ├── sync.py               # 同步桥接 StpUtilSync
 ├── adapter/              # HttpContext + 路径规则 + 统一管道
-├── integration/          # FastAPI / Flask / Django / Starlette（只做适配）
+├── integration/          # Web 框架适配、请求状态与异常响应
 ├── storage/              # Memory / Redis
 ├── strategy/             # Token 生成风格
 ├── security/             # Nonce / 登录 Refresh / Temp Token
-├── oauth2/  sso/  online/
+├── online/               # 在线连接、WebSocket 鉴权、Redis 下线事件桥
+├── social.py             # 第三方 OAuth2 登录与本地账号映射
+├── observability.py      # Prometheus 指标和就绪检查
+└── oauth2/  sso/
 ```
 
 依赖方向只能从上到下：`integration` 可以依赖 core，core 绝不能 import FastAPI / Flask / Django。
 
 示例见 [examples/](examples/)。
+
+## 开发与文档
+
+```bash
+uv sync --extra dev --extra redis --extra jwt --extra social
+uv run --no-sync python -m pytest -q -rs
+uv run --no-sync python scripts/benchmark.py --count 1000
+uv run --no-sync --with "mkdocs>=1.6,<2" mkdocs build --dirty
+```
+
+未安装的 Web 框架会跳过对应测试。性能脚本统计登录登出、登录校验、权限校验和会话写入的吞吐量及 p50 / p95 延迟，默认使用内存存储。中文文档站输出至 `build/docs/`，不启动服务器。完整框架测试命令及独立 Redis 基准说明见[测试与性能](docs/development.md)。
 
 ---
 

@@ -47,6 +47,7 @@ class EventData:
     timestamp: int = field(default_factory=now_ms)
     detail: dict[str, Any] = field(default_factory=dict)
     device_id: str | None = None
+    remote: bool = False  # 由跨进程通知桥接收，禁止再次广播
 
 
 Listener = Callable[[EventData], Any | Awaitable[Any]]

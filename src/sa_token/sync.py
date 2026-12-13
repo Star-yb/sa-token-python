@@ -340,6 +340,31 @@ class StpUtilSync:
         run_sync(StpUtil.delete_session(login_id))
 
     @staticmethod
+    def create_anonymous_session(*, timeout: int = 1800) -> SaSession:
+        return run_sync(StpUtil.create_anonymous_session(timeout=timeout))
+
+    @staticmethod
+    def get_anonymous_session(session_id: str) -> SaSession | None:
+        return run_sync(StpUtil.get_anonymous_session(session_id))
+
+    @staticmethod
+    def delete_anonymous_session(session_id: str) -> None:
+        run_sync(StpUtil.delete_anonymous_session(session_id))
+
+    @staticmethod
+    def get_custom_session(
+        session_id: str, *, namespace: str = "default",
+        create: bool = True, timeout: int | None = None,
+    ) -> SaSession | None:
+        return run_sync(StpUtil.get_custom_session(
+            session_id, namespace=namespace, create=create, timeout=timeout
+        ))
+
+    @staticmethod
+    def delete_custom_session(session_id: str, *, namespace: str = "default") -> None:
+        run_sync(StpUtil.delete_custom_session(session_id, namespace=namespace))
+
+    @staticmethod
     def disable(login_id: Any, seconds: int, *, service: str = "login", level: int = 1) -> None:
         run_sync(StpUtil.disable(login_id, seconds, service=service, level=level))
 

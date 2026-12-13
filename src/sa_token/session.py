@@ -1,7 +1,6 @@
-"""Session：挂在账号或单个 token 上的 KV 数据。
+"""账号、Token、匿名和自定义 KV 会话。
 
-Session 对象本身是「远端数据的把手」，每次写操作都会落存储，
-这样多进程部署下不会出现各自持有过期副本的问题。
+读操作使用取得对象时的快照；每次写入通过存储 CAS 合并并发变更。
 """
 
 from __future__ import annotations
@@ -61,6 +60,26 @@ class SaSession:
 
     async def get(self, name: str, default: Any = None) -> Any:
         return self._data.data.get(name, default)
+
+    async def get_timeout(self) -> int:
+        """剩余秒数；-1 永久，-2 不存在或已被同名新会话替代。"""
+        if self._data.generation is not None:
+            raw = await self._storage.get(self._key)
+            current = SessionData.from_json(raw) if raw else None
+            if current is None or current.generation != self._data.generation:
+                return -2
+        return await self._storage.ttl(self._key)
+
+    async def refresh(self) -> bool:
+        """用远端快照刷新当前把手，不续期；原会话不存在时返回 False。"""
+        raw = await self._storage.get(self._key)
+        current = SessionData.from_json(raw) if raw else None
+        if current is None or current.generation != self._data.generation:
+            return False
+        self._data = current
+        self._loaded_raw = raw
+        self._base = self._snapshot()
+        return True
 
     async def get_typed(
         self,
@@ -141,6 +160,8 @@ class SaSession:
                 return
             current = await self._storage.get(self._key)
             if current is None:
+                if self._data.generation is not None:
+                    raise SaTokenException("会话已过期或不存在")
                 return
             merged = self._merge(current)
             if merged is None:
@@ -152,6 +173,10 @@ class SaSession:
 
     def _merge(self, current_raw: str) -> SessionData | None:
         remote = SessionData.from_json(current_raw)
+        if self._data.generation is not None and (
+            remote is None or remote.generation != self._data.generation
+        ):
+            raise SaTokenException("会话已被替换，无法写入旧快照")
         if remote is None:
             return None
         data = dict(remote.data)
@@ -183,6 +208,8 @@ class SaSession:
         return SessionData(
             id=self._data.id or remote.id,
             create_time=remote.create_time or self._data.create_time,
+            generation=remote.generation,
+            write_timeout=remote.write_timeout,
             data=data,
             terminal_list=list(by_token.values()),
             history_terminal_count=max(

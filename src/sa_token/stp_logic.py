@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import secrets
 from typing import TYPE_CHECKING, Any
 
 from .context import get_current_token, set_current
@@ -761,6 +762,77 @@ class StpLogic:
         normalized_id = self.normalize_login_id(login_id)
         await self.storage.delete(self._session_key(normalized_id))
 
+    def _independent_key(
+        self, session_id: str, *, namespace: str = "default", anonymous: bool = False
+    ) -> str:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise SaTokenException("session_id 不能为空")
+        if anonymous:
+            return self.config.make_key(self.login_type, "anon-session", session_id)
+        if not isinstance(namespace, str) or not namespace.strip() or ":" in namespace:
+            raise SaTokenException("namespace 不能为空或包含冒号")
+        suffix = f"custom-session:{namespace.strip()}"
+        return self.config.make_key(self.login_type, suffix, session_id)
+
+    async def _load_independent(
+        self, key: str, session_id: str, *, timeout: int | None = None, exclusive: bool = False
+    ) -> SaSession | None:
+        for _ in range(12):
+            raw = None if exclusive else await self.storage.get(key)
+            if raw is not None:
+                data = SessionData.from_json(raw)
+                if data is None or data.id != session_id or not data.generation:
+                    raise SaTokenException("独立会话数据无效")
+                self._validate_timeout(data.write_timeout)
+                return SaSession(self.storage, key, data, data.write_timeout, loaded_raw=raw)
+            if timeout is None:
+                return None
+            data = SessionData(
+                id=session_id, generation=secrets.token_hex(16), write_timeout=timeout
+            )
+            payload = data.to_json()
+            if await self.storage.set_if_absent(key, payload, timeout):
+                return SaSession(self.storage, key, data, timeout, loaded_raw=payload)
+            if exclusive:
+                return None
+        raise SaTokenException("独立会话并发创建失败")
+
+    async def create_anonymous_session(self, *, timeout: int = 1800) -> SaSession:
+        """服务端生成随机访客 ID，独立于登录 Token 和账号会话。"""
+        self._validate_timeout(timeout)
+        for _ in range(12):
+            session_id = secrets.token_urlsafe(32)
+            session = await self._load_independent(
+                self._independent_key(session_id, anonymous=True), session_id,
+                timeout=timeout, exclusive=True,
+            )
+            if session is not None:
+                return session
+        raise SaTokenException("无法分配匿名会话 ID")
+
+    async def get_anonymous_session(self, session_id: str) -> SaSession | None:
+        """按已有 ID 查找，未知 ID 不创建会话。"""
+        return await self._load_independent(
+            self._independent_key(session_id, anonymous=True), session_id
+        )
+
+    async def delete_anonymous_session(self, session_id: str) -> None:
+        await self.storage.delete(self._independent_key(session_id, anonymous=True))
+
+    async def get_custom_session(
+        self, session_id: str, *, namespace: str = "default",
+        create: bool = True, timeout: int | None = None,
+    ) -> SaSession | None:
+        """按业务命名空间和 ID 获取独立会话，timeout 只在创建时生效。"""
+        key = self._independent_key(session_id, namespace=namespace)
+        ttl = self.config.timeout if timeout is None else timeout
+        self._validate_timeout(ttl)
+        return await self._load_independent(key, session_id, timeout=ttl if create else None)
+
+    async def delete_custom_session(self, session_id: str, *, namespace: str = "default") -> None:
+        key = self._independent_key(session_id, namespace=namespace)
+        await self.storage.delete(key)
+
     # ------------------------------------------------------------------ 权限 / 角色
 
     async def get_permissions(self, login_id: Any) -> list[str]:
@@ -863,6 +935,14 @@ class StpLogic:
     async def has_roles_or(self, login_id: Any, roles: list[str]) -> bool:
         return match_any(await self.get_roles(login_id), roles)
 
+    @staticmethod
+    def _missing_requirement(
+        granted: list[str], required: list[str], mode: MatchMode
+    ) -> str | None:
+        if mode == "AND":
+            return match_all(granted, required)
+        return None if match_any(granted, required) else " | ".join(required)
+
     async def check_permission(
         self,
         login_id: Any,
@@ -874,19 +954,16 @@ class StpLogic:
         if not required:
             return
         granted = await self.get_permissions(login_id)
+        missing = self._missing_requirement(granted, required, mode)
         await self._emit(
             Event.PERMISSION_CHECK,
             login_id=str(login_id),
             required=required,
             mode=mode,
+            allowed=missing is None,
         )
-        if mode == "AND":
-            missing = match_all(granted, required)
-            if missing is not None:
-                raise NotPermissionException(missing, login_type=self.login_type)
-            return
-        if not match_any(granted, required):
-            raise NotPermissionException(" | ".join(required), login_type=self.login_type)
+        if missing is not None:
+            raise NotPermissionException(missing, login_type=self.login_type)
 
     async def check_role(
         self,
@@ -899,14 +976,13 @@ class StpLogic:
         if not required:
             return
         granted = await self.get_roles(login_id)
-        await self._emit(Event.ROLE_CHECK, login_id=str(login_id), required=required, mode=mode)
-        if mode == "AND":
-            missing = match_all(granted, required)
-            if missing is not None:
-                raise NotRoleException(missing, login_type=self.login_type)
-            return
-        if not match_any(granted, required):
-            raise NotRoleException(" | ".join(required), login_type=self.login_type)
+        missing = self._missing_requirement(granted, required, mode)
+        await self._emit(
+            Event.ROLE_CHECK, login_id=str(login_id), required=required, mode=mode,
+            allowed=missing is None,
+        )
+        if missing is not None:
+            raise NotRoleException(missing, login_type=self.login_type)
 
     # ------------------------------------------------------------------ 封禁
 

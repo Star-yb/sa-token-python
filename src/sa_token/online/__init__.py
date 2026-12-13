@@ -26,11 +26,12 @@ from ..device import normalize_device_id
 from ..exception import NotLoginException, NotLoginType
 from ..listener import Event, EventData
 from ..model import now_ms
+from .redis import RedisOfflineBridge
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
     from ..manager import SaTokenManager
 
-__all__ = ["OnlineUser", "OnlineManager", "WebSocketAuthenticator"]
+__all__ = ["OnlineUser", "OnlineManager", "WebSocketAuthenticator", "RedisOfflineBridge"]
 
 logger = logging.getLogger("sa_token.online")
 

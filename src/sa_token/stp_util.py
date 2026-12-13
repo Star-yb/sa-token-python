@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from .context import get_current_login_id, get_current_token
 from .exception import SaTokenNotInitializedException
-from .model import DEFAULT_LOGIN_TYPE, TerminalInfo, TokenInfo
+from .model import DEFAULT_LOGIN_TYPE, LoginRecord, TerminalInfo, TokenInfo
 from .permission import MatchMode
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
@@ -66,6 +66,7 @@ class StpUtil:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
         timeout: int | None = None,
         active_timeout: int | None = None,
         tag: str | None = None,
@@ -75,6 +76,7 @@ class StpUtil:
         return await StpUtil.logic().login(
             login_id,
             device=device,
+            device_id=device_id,
             timeout=timeout,
             active_timeout=active_timeout,
             tag=tag,
@@ -87,6 +89,7 @@ class StpUtil:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
         timeout: int | None = None,
         active_timeout: int | None = None,
         tag: str | None = None,
@@ -95,6 +98,7 @@ class StpUtil:
         return await StpUtil.logic().login_with_refresh(
             login_id,
             device=device,
+            device_id=device_id,
             timeout=timeout,
             active_timeout=active_timeout,
             tag=tag,
@@ -106,32 +110,42 @@ class StpUtil:
         return await get_manager().refresh_tokens.refresh(refresh_token)
 
     @staticmethod
-    async def logout(login_id: Any, *, device: str | None = None) -> None:
-        await StpUtil.logic().logout(login_id, device=device)
+    async def logout(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
+        await StpUtil.logic().logout(login_id, device=device, device_id=device_id)
 
     @staticmethod
     async def logout_by_token(token: str | None = None) -> None:
         await StpUtil.logic().logout_by_token(token)
 
     @staticmethod
-    async def kickout(login_id: Any, *, device: str | None = None) -> None:
-        await StpUtil.logic().kickout(login_id, device=device)
+    async def kickout(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
+        await StpUtil.logic().kickout(login_id, device=device, device_id=device_id)
 
     @staticmethod
     async def kickout_by_token(token: str | None = None) -> None:
         await StpUtil.logic().kickout_by_token(token)
 
     @staticmethod
-    async def replaced(login_id: Any, *, device: str | None = None) -> None:
-        await StpUtil.logic().replaced(login_id, device=device)
+    async def replaced(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
+        await StpUtil.logic().replaced(login_id, device=device, device_id=device_id)
 
     @staticmethod
     async def replaced_by_token(token: str | None = None) -> None:
         await StpUtil.logic().replaced_by_token(token)
 
     @staticmethod
-    async def is_login_by_login_id(login_id: Any, *, device: str | None = None) -> bool:
-        return await StpUtil.logic().is_login_by_login_id(login_id, device=device)
+    async def is_login_by_login_id(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> bool:
+        return await StpUtil.logic().is_login_by_login_id(
+            login_id, device=device, device_id=device_id
+        )
 
     @staticmethod
     async def is_login(token: str | None = None) -> bool:
@@ -140,6 +154,10 @@ class StpUtil:
     @staticmethod
     async def check_login(token: str | None = None) -> str:
         return await StpUtil.logic().check_login(token)
+
+    @staticmethod
+    async def check_login_info(token: str | None = None) -> TokenInfo:
+        return await StpUtil.logic().check_login_info(token)
 
     @staticmethod
     async def get_login_id(token: str | None = None) -> str:
@@ -346,8 +364,28 @@ class StpUtil:
     # 查询 -----------------------------------------------------------------
 
     @staticmethod
-    async def get_terminal_list(login_id: Any, *, device: str | None = None) -> list[TerminalInfo]:
-        return await StpUtil.logic().get_terminal_list(login_id, device=device)
+    async def get_terminal_list(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> list[TerminalInfo]:
+        return await StpUtil.logic().get_terminal_list(login_id, device=device, device_id=device_id)
+
+    @staticmethod
+    async def get_login_history(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> list[LoginRecord]:
+        return await StpUtil.logic().get_login_history(login_id, device=device, device_id=device_id)
+
+    @staticmethod
+    async def trust_device(login_id: Any, device_id: str, seconds: int = 2592000) -> None:
+        await StpUtil.logic().trust_device(login_id, device_id, seconds)
+
+    @staticmethod
+    async def is_trusted_device(login_id: Any, device_id: str) -> bool:
+        return await StpUtil.logic().is_trusted_device(login_id, device_id)
+
+    @staticmethod
+    async def untrust_device(login_id: Any, device_id: str) -> None:
+        await StpUtil.logic().untrust_device(login_id, device_id)
 
     @staticmethod
     async def get_terminal_info(token: str | None = None) -> TerminalInfo | None:
@@ -358,18 +396,27 @@ class StpUtil:
         return await StpUtil.logic().get_login_device_type(token)
 
     @staticmethod
+    async def get_login_device_id(token: str | None = None) -> str | None:
+        return await StpUtil.logic().get_login_device_id(token)
+
+    @staticmethod
     async def get_token_value_by_login_id(
-        login_id: Any, *, device: str | None = None
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
     ) -> str | None:
-        return await StpUtil.logic().get_token_value_by_login_id(login_id, device=device)
+        return await StpUtil.logic().get_token_value_by_login_id(
+            login_id, device=device, device_id=device_id
+        )
 
     @staticmethod
     async def get_token_value_list_by_login_id(
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
     ) -> list[str]:
-        return await StpUtil.logic().get_token_value_list_by_login_id(login_id, device=device)
+        return await StpUtil.logic().get_token_value_list_by_login_id(
+            login_id, device=device, device_id=device_id
+        )
 
     @staticmethod
     async def search_token_value(

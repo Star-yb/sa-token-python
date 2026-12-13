@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from fastapi import Depends, FastAPI, Response, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from sa_token import (
     NotLoginException,
@@ -21,6 +21,7 @@ from sa_token import (
 )
 from sa_token.integration.fastapi import (
     BearerLoginId,
+    DeviceId,
     LoginId,
     SaTokenFastAPI,
     SaTokenMiddleware,
@@ -50,6 +51,7 @@ sa = SaTokenFastAPI()
 class LoginRequest(BaseModel):
     username: str
     password: str
+    device_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"\S")
 
 
 class RefreshRequest(BaseModel):
@@ -77,7 +79,9 @@ async def login(payload: LoginRequest, response: Response) -> dict:
     if payload.password != "123456":
         return {"code": 400, "message": "账号或密码错误"}
 
-    tokens = await StpUtil.login_with_refresh(payload.username, device="web")
+    tokens = await StpUtil.login_with_refresh(
+        payload.username, device="web", device_id=payload.device_id
+    )
     await StpUtil.set_permissions(payload.username, ["user:read", "order:*"])
     await StpUtil.set_roles(payload.username, ["admin"])
     set_token_cookie(response, tokens.access_token)
@@ -107,6 +111,26 @@ async def me() -> dict:
 @app.get("/me-bearer")
 async def me_bearer(login_id: BearerLoginId) -> dict:
     return {"login_id": login_id}
+
+
+@app.get("/me/devices")
+async def devices(login_id: LoginId, device_id: DeviceId) -> dict:
+    """只展示当前账号的设备元数据，不把 TerminalInfo 中的 Token 返回给客户端。"""
+    terminals = await StpUtil.get_terminal_list(login_id)
+    return {
+        "current_device_id": device_id,
+        "terminals": [
+            {"device": t.device, "device_id": t.device_id, "login_time": t.login_time}
+            for t in terminals
+        ],
+        "history": await StpUtil.get_login_history(login_id),
+    }
+
+
+@app.post("/me/devices/{device_id}/kickout")
+async def kickout_device(login_id: LoginId, device_id: str) -> dict:
+    await StpUtil.kickout(login_id, device_id=device_id)
+    return {"ok": True}
 
 
 @app.delete("/order/{order_id}")
@@ -166,7 +190,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
-    connection = await online.register(login_id, websocket, device="web")
+    connection = await online.register(
+        login_id, websocket, device=websocket.state.sa_device_type,
+        device_id=websocket.state.sa_device_id,
+    )
     try:
         while True:
             message = await websocket.receive_text()

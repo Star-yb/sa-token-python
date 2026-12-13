@@ -9,7 +9,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
-WEB_FRAMEWORKS = ("fastapi", "starlette", "flask", "django")
+WEB_FRAMEWORKS = ("fastapi", "starlette", "flask", "django", "rest_framework", "ninja")
 
 CORE_MODULES = (
     "sa_token",

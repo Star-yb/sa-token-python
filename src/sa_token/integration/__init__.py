@@ -7,4 +7,4 @@
 
 from __future__ import annotations
 
-__all__ = ["fastapi", "starlette", "flask", "django", "fastapi_oauth2"]
+__all__ = ["fastapi", "starlette", "flask", "django", "drf", "ninja", "fastapi_oauth2"]

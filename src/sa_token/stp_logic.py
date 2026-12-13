@@ -15,6 +15,7 @@ import random
 from typing import TYPE_CHECKING, Any
 
 from .context import get_current_token, set_current
+from .device import DeviceRegistry, normalize_device_id
 from .exception import (
     DisableException,
     NotLoginException,
@@ -27,6 +28,7 @@ from .exception import (
 from .listener import Event, EventData, fingerprint
 from .model import (
     DEFAULT_DEVICE,
+    LoginRecord,
     SessionData,
     TerminalInfo,
     TokenInfo,
@@ -68,6 +70,7 @@ class StpLogic:
     def __init__(self, manager: SaTokenManager, login_type: str = "login") -> None:
         self._manager = manager
         self.login_type = login_type
+        self._devices = DeviceRegistry(manager, login_type)
 
     # ------------------------------------------------------------------ 基础设施
 
@@ -145,6 +148,7 @@ class StpLogic:
         *,
         login_id: str | None = None,
         device: str | None = None,
+        device_id: str | None = None,
         token: str | None = None,
         **detail: Any,
     ) -> None:
@@ -154,6 +158,7 @@ class StpLogic:
                 login_id=login_id,
                 login_type=self.login_type,
                 device=device,
+                device_id=device_id,
                 token_fingerprint=fingerprint(token),
                 detail=detail,
             )
@@ -166,11 +171,13 @@ class StpLogic:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
         timeout: int | None = None,
         active_timeout: int | None = None,
         tag: str | None = None,
         extra: dict[str, Any] | None = None,
         token_value: str | None = None,
+        _from_refresh: bool = False,
     ) -> str:
         """登录并返回 token。
 
@@ -178,6 +185,8 @@ class StpLogic:
         """
         normalized_id = self.normalize_login_id(login_id)
         device_name = device or DEFAULT_DEVICE
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
         await self.check_disable(normalized_id)
 
         effective_timeout = self.config.timeout if timeout is None else timeout
@@ -189,19 +198,23 @@ class StpLogic:
             if session is None:
                 raise SaTokenException("无法创建账号会话，请检查 timeout 配置")
             if self.config.is_concurrent and self.config.is_share:
-                shared = await self._shared_token(session, device_name)
+                shared = await self._shared_token(session, device_name, device_id)
                 if shared is not None:
+                    if not _from_refresh:
+                        await self._devices.record(
+                            normalized_id, LoginRecord(device_name, device_id, shared=True)
+                        )
                     return shared
 
             session.raw.terminal_list = await self._live_terminals(session)
             token, info = await self._allocate_token(
-                normalized_id, device_name, effective_timeout, active_timeout,
+                normalized_id, device_name, device_id, effective_timeout, active_timeout,
                 tag, extra, token_value,
             )
             committed = False
             try:
                 await self._touch_active(token, effective_timeout, info)
-                replaced, overflow = self._plan_login(session, token, device_name)
+                replaced, overflow = self._plan_login(session, token, device_name, device_id)
                 committed = await session._try_save()
             finally:
                 if not committed:
@@ -220,7 +233,12 @@ class StpLogic:
             await self._emit(Event.REPLACED, login_id=normalized_id, device=scope)
         if overflow:
             await self._retire_overflow(normalized_id, overflow)
-        await self._emit(Event.LOGIN, login_id=normalized_id, device=device_name, token=token)
+        if not _from_refresh:
+            await self._devices.record(normalized_id, LoginRecord(device_name, device_id))
+        await self._emit(
+            Event.LOGIN, login_id=normalized_id, device=device_name,
+            device_id=device_id, token=token,
+        )
         return token
 
     async def login_with_refresh(
@@ -228,6 +246,7 @@ class StpLogic:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
         timeout: int | None = None,
         active_timeout: int | None = None,
         tag: str | None = None,
@@ -239,6 +258,7 @@ class StpLogic:
         access_token = await self.login(
             normalized_id,
             device=device_name,
+            device_id=device_id,
             timeout=timeout,
             active_timeout=active_timeout,
             tag=tag,
@@ -255,6 +275,7 @@ class StpLogic:
         self,
         login_id: str,
         device: str,
+        device_id: str | None,
         timeout: int | None,
         active_timeout: int | None,
         tag: str | None,
@@ -270,6 +291,7 @@ class StpLogic:
             info = TokenInfo(
                 login_id=login_id,
                 device=device,
+                device_id=device_id,
                 login_type=self.login_type,
                 timeout=timeout,
                 active_timeout=active_timeout,
@@ -281,30 +303,37 @@ class StpLogic:
             raise SaTokenException("指定的 token_value 已被占用")
         raise SaTokenException("无法分配唯一 token，请检查自定义 TokenStrategy")
 
-    async def _shared_token(self, session: SaSession, device: str) -> str | None:
+    async def _shared_token(
+        self, session: SaSession, device: str, device_id: str | None
+    ) -> str | None:
         for terminal in reversed(session.raw.terminal_list):
-            if terminal.device != device:
+            # 登录共享必须精确匹配；未传 ID 只复用同样未传 ID 的旧终端。
+            if terminal.device != device or terminal.device_id != device_id:
                 continue
             info = await self._live_info(terminal.token)
-            if info is not None and info.login_id == session.id and info.device == device:
+            if (
+                info is not None and info.login_id == session.id
+                and info.device == device and info.device_id == device_id
+            ):
                 await self._renew(terminal.token, info)
                 return terminal.token
         return None
 
     async def _live_terminals(
-        self, session: SaSession, device: str | None = None
+        self, session: SaSession, device: str | None = None, device_id: str | None = None
     ) -> list[TerminalInfo]:
         terminals = [
-            item for item in session.raw.terminal_list if device is None or item.device == device
+            item for item in session.raw.terminal_list if item.matches(device, device_id)
         ]
         infos = await asyncio.gather(*(self._live_info(item.token) for item in terminals))
         return [
             item for item, info in zip(terminals, infos, strict=True)
             if info is not None and info.login_id == session.id and info.device == item.device
+            and info.device_id == item.device_id
         ]
 
     def _plan_login(
-        self, session: SaSession, token: str, device: str
+        self, session: SaSession, token: str, device: str, device_id: str | None
     ) -> tuple[list[TerminalInfo], list[TerminalInfo]]:
         """基于同一个会话快照计算顶号、终端序号及超限淘汰，不写存储。"""
         data = session.raw
@@ -317,7 +346,9 @@ class StpLogic:
             ]
         data.history_terminal_count += 1
         data.terminal_list.append(
-            TerminalInfo(token=token, device=device, index=data.history_terminal_count)
+            TerminalInfo(
+                token=token, device=device, device_id=device_id, index=data.history_terminal_count
+            )
         )
         limit = self.config.max_login_count
         if limit is None or limit <= 0 or len(data.terminal_list) <= limit:
@@ -334,14 +365,17 @@ class StpLogic:
         await self._retire_terminals(login_id, terminals, state)
         for terminal in terminals:
             await self._emit(
-                Event(mode), login_id=login_id, device=terminal.device, token=terminal.token
+                Event(mode), login_id=login_id, device=terminal.device,
+                device_id=terminal.device_id, token=terminal.token,
             )
 
     # ------------------------------------------------------------------ 登出 / 踢人
 
-    async def logout(self, login_id: Any, *, device: str | None = None) -> None:
+    async def logout(
+        self, login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
         """主动登出：token 记录直接删除，不留下线原因。"""
-        await self._offline_by_login_id(login_id, device, None, Event.LOGOUT)
+        await self._offline_by_login_id(login_id, device, device_id, None, Event.LOGOUT)
 
     async def logout_by_token(
         self, token: str | None = None, *, revoke_refresh: bool = True
@@ -363,12 +397,17 @@ class StpLogic:
             ]
             await self._save_or_drop_session(session)
         await self._emit(
-            Event.LOGOUT, login_id=info.login_id, device=info.device, token=token
+            Event.LOGOUT, login_id=info.login_id, device=info.device,
+            device_id=info.device_id, token=token,
         )
 
-    async def kickout(self, login_id: Any, *, device: str | None = None) -> None:
+    async def kickout(
+        self, login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
         """踢人下线：保留下线原因，用户下次请求会收到 ``KICK_OUT``。"""
-        await self._offline_by_login_id(login_id, device, NotLoginType.KICK_OUT, Event.KICKOUT)
+        await self._offline_by_login_id(
+            login_id, device, device_id, NotLoginType.KICK_OUT, Event.KICKOUT
+        )
 
     async def kickout_by_token(self, token: str | None = None) -> None:
         """按 token 踢人，保留 ``KICK_OUT`` 原因并移除对应终端。"""
@@ -399,38 +438,46 @@ class StpLogic:
             event,
             login_id=info.login_id,
             device=info.device,
+            device_id=info.device_id,
             token=token,
         )
 
-    async def replaced(self, login_id: Any, *, device: str | None = None) -> None:
+    async def replaced(
+        self, login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
         """顶号下线：语义上「被新登录挤掉」，与踢人区分开便于前端提示。"""
-        await self._offline_by_login_id(login_id, device, NotLoginType.BE_REPLACED, Event.REPLACED)
+        await self._offline_by_login_id(
+            login_id, device, device_id, NotLoginType.BE_REPLACED, Event.REPLACED
+        )
 
     async def _offline_by_login_id(
         self,
         login_id: Any,
         device: str | None,
+        device_id: str | None,
         state: NotLoginType | None,
         event: Event,
     ) -> None:
         normalized_id = self.normalize_login_id(login_id)
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
         session = await self.get_session(normalized_id, create=False)
         await self._manager.refresh_tokens.revoke_all_for_login(
-            self.login_type, normalized_id, device=device,
+            self.login_type, normalized_id, device=device, device_id=device_id,
             logout_access=session is None and state is None,
         )
         if session is None:
             return
         matched = [
-            t for t in session.raw.terminal_list if device is None or t.device == device
+            t for t in session.raw.terminal_list if t.matches(device, device_id)
         ]
         await self._retire_terminals(normalized_id, matched, state, revoke_refresh=False)
         session.raw.terminal_list = [
-            t for t in session.raw.terminal_list if device is not None and t.device != device
+            t for t in session.raw.terminal_list if not t.matches(device, device_id)
         ]
         await self._save_or_drop_session(session)
         if matched:
-            await self._emit(event, login_id=normalized_id, device=device)
+            await self._emit(event, login_id=normalized_id, device=device, device_id=device_id)
 
     async def _retire_terminals(
         self,
@@ -442,7 +489,10 @@ class StpLogic:
     ) -> None:
         for terminal in terminals:
             info = await self._read_token_info(terminal.token)
-            if info is None or info.login_id != login_id or info.is_offline:
+            if (
+                info is None or info.login_id != login_id or info.is_offline
+                or info.device != terminal.device or info.device_id != terminal.device_id
+            ):
                 continue
             if revoke_refresh:
                 await self._manager.refresh_tokens.revoke_for_access(
@@ -481,6 +531,10 @@ class StpLogic:
 
     async def check_login(self, token: str | None = None) -> str:
         """校验登录态，返回 ``login_id``；失败抛 :class:`NotLoginException`。"""
+        return (await self.check_login_info(token)).login_id
+
+    async def check_login_info(self, token: str | None = None) -> TokenInfo:
+        """返回已校验的身份及设备，避免请求适配层二次查询。"""
         token = token or get_current_token()
         if not token:
             raise NotLoginException(NotLoginType.NOT_TOKEN, login_type=self.login_type)
@@ -500,7 +554,7 @@ class StpLogic:
         await self._renew(token, info)
 
         set_current(token, info.login_id)
-        return info.login_id
+        return info
 
     async def is_login(self, token: str | None = None) -> bool:
         """:meth:`check_login` 的布尔包装，不抛异常。"""
@@ -954,6 +1008,34 @@ class StpLogic:
             return -2
         return await self.storage.ttl(self._safe_key(token, business))
 
+    # ------------------------------------------------------------------ 设备
+
+    async def trust_device(self, login_id: Any, device_id: str, seconds: int = 2592000) -> None:
+        """仅供业务完成额外确认后调用。设备 ID 本身不构成身份证明。"""
+        self._validate_timeout(seconds)
+        key = self._devices.trust_key(self.normalize_login_id(login_id), device_id)
+        await self.storage.set(key, "1", seconds)
+
+    async def is_trusted_device(self, login_id: Any, device_id: str) -> bool:
+        key = self._devices.trust_key(self.normalize_login_id(login_id), device_id)
+        return await self.storage.get(key) == "1"
+
+    async def untrust_device(self, login_id: Any, device_id: str) -> None:
+        key = self._devices.trust_key(self.normalize_login_id(login_id), device_id)
+        await self.storage.delete(key)
+
+    async def get_login_history(
+        self, login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> list[LoginRecord]:
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
+        rows = await self._devices.history(self.normalize_login_id(login_id))
+        return [
+            row for row in rows
+            if (device is None or row.device == device)
+            and (device_id is None or row.device_id == device_id)
+        ]
+
     # ------------------------------------------------------------------ 查询
 
     async def get_terminal_list(
@@ -961,23 +1043,28 @@ class StpLogic:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
     ) -> list[TerminalInfo]:
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
         session = await self.get_session(login_id, create=False)
         if session is None:
             return []
-        return await self._live_terminals(session, device)
+        return await self._live_terminals(session, device, device_id)
 
-    async def is_login_by_login_id(self, login_id: Any, *, device: str | None = None) -> bool:
+    async def is_login_by_login_id(
+        self, login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> bool:
         """查询账号是否有可用的登录终端，不触发续期。"""
         if await self.is_disable(login_id):
             return False
-        return bool(await self.get_terminal_list(login_id, device=device))
+        return bool(await self.get_terminal_list(login_id, device=device, device_id=device_id))
 
     async def get_token_value_by_login_id(
-        self, login_id: Any, *, device: str | None = None
+        self, login_id: Any, *, device: str | None = None, device_id: str | None = None
     ) -> str | None:
         """与 Sa-Token 一致，多端并存时返回最后登录的有效终端。"""
-        terminals = await self.get_terminal_list(login_id, device=device)
+        terminals = await self.get_terminal_list(login_id, device=device, device_id=device_id)
         return terminals[-1].token if terminals else None
 
     async def get_terminal_info(self, token: str | None = None) -> TerminalInfo | None:
@@ -995,15 +1082,20 @@ class StpLogic:
         info = await self._live_info(token) if token else None
         return info.device if info else None
 
+    async def get_login_device_id(self, token: str | None = None) -> str | None:
+        token = token or get_current_token()
+        info = await self._live_info(token) if token else None
+        return info.device_id if info else None
+
     async def get_token_value_list_by_login_id(
         self,
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
     ) -> list[str]:
-        return [
-            terminal.token for terminal in await self.get_terminal_list(login_id, device=device)
-        ]
+        terminals = await self.get_terminal_list(login_id, device=device, device_id=device_id)
+        return [terminal.token for terminal in terminals]
 
     async def search_token_value(
         self,

@@ -21,10 +21,11 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..adapter.http import HttpContext
+from ..adapter.pipeline import build_rule, run_auth_flow
+from ..device import normalize_device_id
 from ..exception import NotLoginException, NotLoginType
 from ..listener import Event, EventData
 from ..model import now_ms
-from ..token_io import read_token
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
     from ..manager import SaTokenManager
@@ -44,6 +45,7 @@ class OnlineUser:
     connection_id: str = ""
     connect_time: int = field(default_factory=now_ms)
     last_heartbeat: int = field(default_factory=now_ms)
+    device_id: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
@@ -68,21 +70,25 @@ class OnlineManager:
         manager: SaTokenManager,
         *,
         heartbeat_timeout: int = 300,
+        login_type: str = "login",
         sender: Sender | None = None,
         closer: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         self._manager = manager
+        self.login_type = login_type
         self.heartbeat_timeout = heartbeat_timeout
         self._sender = sender
         self._closer = closer
         # login_id -> {connection_id: 连接对象}
         self._connections: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
+        manager.on(Event.LOGOUT, self._on_offline_event)
         manager.on(Event.KICKOUT, self._on_offline_event)
         manager.on(Event.REPLACED, self._on_offline_event)
 
     def _key(self, login_id: str, connection_id: str) -> str:
-        return self._manager.config.make_key("online", "user", f"{login_id}:{connection_id}")
+        kind = "user" if self.login_type == "login" else f"type:{self.login_type}"
+        return self._manager.config.make_key("online", kind, f"{login_id}:{connection_id}")
 
     @property
     def _storage(self):
@@ -95,12 +101,14 @@ class OnlineManager:
         *,
         connection_id: str | None = None,
         device: str = "default",
+        device_id: str | None = None,
     ) -> OnlineUser:
         """登记一条在线连接。"""
         resolved_id = connection_id or uuid.uuid4().hex
         user = OnlineUser(
             login_id=login_id,
             device=device,
+            device_id=normalize_device_id(device_id) if device_id is not None else None,
             connection_id=resolved_id,
         )
         await self._storage.set(
@@ -151,7 +159,7 @@ class OnlineManager:
             for key in keys:
                 raw = await self._storage.get(key)
                 user = OnlineUser.from_json(raw) if raw else None
-                if user is not None:
+                if user is not None and user.login_id == login_id:
                     users.append(user)
             if cursor is None:
                 return users
@@ -174,13 +182,18 @@ class OnlineManager:
                 continue
         return sent
 
-    async def send_to_device(self, login_id: str, device: str, message: str) -> int:
+    async def send_to_device(
+        self, login_id: str, device: str, message: str, *, device_id: str | None = None
+    ) -> int:
         """只向指定设备类型推送。"""
         if self._sender is None:
             raise RuntimeError("未配置 sender，无法推送消息")
         online_users = await self.get_online_users(login_id)
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
         allowed_ids = {
-            user.connection_id for user in online_users if user.device == device
+            user.connection_id for user in online_users
+            if user.device == device and (device_id is None or user.device_id == device_id)
         }
         sent = 0
         async with self._lock:
@@ -201,13 +214,17 @@ class OnlineManager:
                 continue
         return sent
 
-    async def kickout(self, login_id: str) -> None:
+    async def kickout(
+        self, login_id: str, *, device: str | None = None, device_id: str | None = None
+    ) -> None:
         """踢人并断开该用户的连接。
 
         先走核心的 ``kickout`` 让 token 失效，再断开连接：顺序反了的话，
         客户端可能在断线重连的瞬间用旧 token 重新连上。
         """
-        await self._manager.stp().kickout(login_id)
+        await self._manager.stp(self.login_type).kickout(
+            login_id, device=device, device_id=device_id
+        )
 
     async def disconnect_user(self, login_id: str) -> None:
         async with self._lock:
@@ -225,19 +242,22 @@ class OnlineManager:
                 logger.warning("关闭在线连接失败：login_id=%s", login_id, exc_info=exc)
                 continue
 
-    async def disconnect_device(self, login_id: str, device: str) -> None:
+    async def disconnect_device(
+        self, login_id: str, device: str | None, *, device_id: str | None = None
+    ) -> None:
         """断开本进程中该用户指定设备的连接。"""
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
         online_users = await self.get_online_users(login_id)
         connection_ids = {
-            user.connection_id for user in online_users if user.device == device
+            user.connection_id for user in online_users
+            if (device is None or user.device == device)
+            and (device_id is None or user.device_id == device_id)
         }
         async with self._lock:
             bucket = self._connections.get(login_id, {})
-            connections = [
-                bucket.pop(connection_id)
-                for connection_id in list(connection_ids)
-                if connection_id in bucket
-            ]
+            connection_ids.intersection_update(bucket)
+            connections = [bucket.pop(connection_id) for connection_id in connection_ids]
             if not bucket:
                 self._connections.pop(login_id, None)
         for connection_id in connection_ids:
@@ -283,11 +303,14 @@ class OnlineManager:
         return len(stale)
 
     async def _on_offline_event(self, data: EventData) -> None:
-        """StpUtil.kickout/replaced 也能自动断开本进程连接。"""
-        if data.login_id is None:
+        """账号或设备下线时同步断开本进程连接。"""
+        if data.login_id is None or data.login_type != self.login_type:
             return
-        if data.device:
-            await self.disconnect_device(data.login_id, data.device)
+        # 刷新流程也会登出单个旧 token，不能据此断开整个设备。
+        if data.event is Event.LOGOUT and data.token_fingerprint is not None:
+            return
+        if data.device is not None or data.device_id is not None:
+            await self.disconnect_device(data.login_id, data.device, device_id=data.device_id)
         else:
             await self.disconnect_user(data.login_id)
 
@@ -305,11 +328,9 @@ class WebSocketAuthenticator:
 
     async def authenticate(self, ctx: HttpContext) -> str:
         """握手阶段鉴权，返回 ``login_id``，失败抛 :class:`NotLoginException`。"""
-        token = read_token(ctx, self._manager.config)
-        login_id = await self._manager.stp(self.login_type).check_login(token)
-        ctx.state["stp_token"] = token
-        ctx.state["stp_login_id"] = login_id
-        return login_id
+        result = await run_auth_flow(ctx, self._manager, build_rule(), login_type=self.login_type)
+        assert result.login_id is not None
+        return result.login_id
 
     async def authenticate_token(self, token: str | None) -> str:
         """已经自行取到 token（例如从首条消息里读）时使用。"""

@@ -27,6 +27,8 @@ class AuthResult:
     token: str | None = None
     login_id: str | None = None
     anonymous: bool = False
+    device_type: str | None = None
+    device_id: str | None = None
 
 
 def resolve_token(ctx: HttpContext, manager: SaTokenManager) -> str | None:
@@ -55,7 +57,8 @@ async def run_auth_flow(
         return AuthResult(token=token, anonymous=True)
 
     logic = manager.stp(login_type)
-    login_id = await logic.check_login(token)
+    info = await logic.check_login_info(token)
+    login_id = info.login_id
 
     permission_groups = list(rule.permission_groups)
     if not permission_groups and rule.permissions:
@@ -71,8 +74,12 @@ async def run_auth_flow(
 
     ctx.state["stp_login_id"] = login_id
     ctx.state["stp_token"] = token
+    ctx.state["stp_device_type"] = info.device
+    ctx.state["stp_device_id"] = info.device_id
     set_current(token, login_id)
-    return AuthResult(token=token, login_id=login_id)
+    return AuthResult(
+        token=token, login_id=login_id, device_type=info.device, device_id=info.device_id
+    )
 
 
 async def run_path_auth(

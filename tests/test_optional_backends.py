@@ -209,3 +209,19 @@ async def test_two_managers_share_one_terminal_on_redis(redis_storage) -> None:
     with pytest.raises(SecurityException):
         await second.refresh_tokens.refresh(app.refresh_token)
     assert await second.stp().search_token_value() == [web]
+
+
+async def test_device_registry_is_shared_across_managers(redis_storage):
+    builder = SaToken.builder().storage(redis_storage).print_banner(False)
+    first, second = builder.build().stp(), builder.build().stp()
+    tokens = await asyncio.gather(
+        first.login("u", device="web", device_id="a"),
+        second.login("u", device="web", device_id="b"),
+    )
+    await first.trust_device("u", "a", 60)
+    assert await second.is_trusted_device("u", "a")
+    assert not await second.is_trusted_device("u", "b")
+    await second.kickout("u", device_id="a")
+    assert not await first.is_login(tokens[0])
+    assert await first.is_login(tokens[1])
+    assert {row.device_id for row in await second.get_login_history("u")} == {"a", "b"}

@@ -44,6 +44,7 @@ class _RefreshRecord:
     timeout: int | None = None
     active_timeout: int | None = None
     tag: str | None = None
+    device_id: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
@@ -68,6 +69,7 @@ class _FamilyRecord:
     refresh_tokens: list[str] = field(default_factory=list)
     revoked: bool = False
     device: str | None = None
+    device_id: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
@@ -142,6 +144,7 @@ class RefreshTokenManager:
                 login_id=login_id,
                 login_type=login_type,
                 device=info.device,
+                device_id=info.device_id,
                 family_id=resolved_family,
                 generation=generation,
                 timeout=info.timeout,
@@ -215,6 +218,8 @@ class RefreshTokenManager:
             new_access = await logic.login(
                 record.login_id,
                 device=record.device,
+                device_id=record.device_id,
+                _from_refresh=True,
                 timeout=record.timeout,
                 active_timeout=record.active_timeout,
                 tag=record.tag,
@@ -307,6 +312,7 @@ class RefreshTokenManager:
         *,
         logout_access: bool = True,
         device: str | None = None,
+        device_id: str | None = None,
         access_token: str | None = None,
     ) -> None:
         """按账号、设备或单一 access 筛选，覆盖同一终端对应的多个 family。"""
@@ -314,7 +320,7 @@ class RefreshTokenManager:
         families = json.loads(raw) if raw else []
         if isinstance(families, list):
             for family_id in families:
-                if device is not None or access_token is not None:
+                if device is not None or device_id is not None or access_token is not None:
                     payload = await self._storage.get(self._family_key(family_id))
                     family = _FamilyRecord.from_json(payload) if payload else None
                     if family is None:
@@ -322,6 +328,8 @@ class RefreshTokenManager:
                     if access_token is not None and access_token not in family.access_tokens:
                         continue
                     if device is not None and await self._family_device(family) != device:
+                        continue
+                    if device_id is not None and family.device_id != device_id:
                         continue
                 await self.revoke_family(str(family_id), logout_access=logout_access)
         # revoke_family 已通过 CAS 逐项摘除，不能清除其他设备或并发新登录的索引。
@@ -437,7 +445,10 @@ class RefreshTokenManager:
         for attempt in range(12):
             raw = await self._storage.get(key)
             if raw is None:
-                family = _FamilyRecord(record.login_id, record.login_type, device=record.device)
+                family = _FamilyRecord(
+                    record.login_id, record.login_type, device=record.device,
+                    device_id=record.device_id,
+                )
                 family.access_tokens.append(record.access_token)
                 family.refresh_tokens.append(record.refresh_token)
                 if await self._storage.set_if_absent(
@@ -450,6 +461,7 @@ class RefreshTokenManager:
             if family is None or family.revoked:
                 raise SecurityException("REFRESH_FAMILY_REVOKED", "token family 已被吊销")
             family.device = record.device
+            family.device_id = record.device_id
             await self._prune_family(family)
             if record.access_token not in family.access_tokens:
                 family.access_tokens.append(record.access_token)

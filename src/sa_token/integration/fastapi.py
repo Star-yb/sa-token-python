@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, TypeVar, get_args, get_origin, get_type_hints
 
 try:
@@ -27,19 +27,20 @@ except ImportError as exc:  # pragma: no cover - 依赖缺失路径
     ) from exc
 
 from ..adapter.path import PathAuthConfig
-from ..adapter.pipeline import build_rule, run_auth_flow
 from ..context import get_current_login_id, get_current_token
 from ..exception import NotLoginException, NotLoginType
 from ..permission import MatchMode
-from ..stp_util import get_manager
 from .starlette import (
     SaTokenMiddleware,
     StarletteHttpContext,
+    _authorize,
+    _optional_login,
     check_disable,
     check_login,
     check_permission,
     check_role,
     check_safe,
+    current_device_id,
     current_login_id,
     current_login_id_or_none,
     current_token,
@@ -48,6 +49,7 @@ from .starlette import (
 )
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_bearer_scheme = HTTPBearer(auto_error=False)
 
 __all__ = [
     "SaTokenFastAPI",
@@ -63,6 +65,8 @@ __all__ = [
     "current_login_id",
     "current_login_id_or_none",
     "current_token",
+    "current_device_id",
+    "DeviceId",
     "LoginId",
     "OptionalLoginId",
     "TokenValue",
@@ -88,18 +92,15 @@ def _extract_request(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Request:
 
 
 def _annotation_is_request(annotation: Any) -> bool:
-    if annotation is Request or annotation in {"Request", "starlette.requests.Request"}:
-        return True
-    origin = get_origin(annotation)
-    if origin is Annotated:
-        args = get_args(annotation)
-        return bool(args) and _annotation_is_request(args[0])
-    return any(_annotation_is_request(arg) for arg in get_args(annotation))
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    return annotation is Request or annotation in ("Request", "starlette.requests.Request")
 
 
 def _resolved_hints(view: Callable[..., Any]) -> dict[str, Any]:
     try:
-        return get_type_hints(view)
+        # Depends、Query、Body 等信息都存储在 Annotated 元数据中。
+        return get_type_hints(view, include_extras=True)
     except Exception:
         return {}
 
@@ -137,7 +138,9 @@ def _endpoint_signature(view: Callable[..., Any]) -> tuple[inspect.Signature, st
             params.insert(params.index(var_positional[0]) + 1, request_param)
         else:
             params.append(request_param)
-    return signature.replace(parameters=params), injected_name
+    return signature.replace(
+        parameters=params, return_annotation=hints.get("return", signature.return_annotation)
+    ), injected_name
 
 
 class SaTokenFastAPI:
@@ -183,10 +186,48 @@ class SaTokenFastAPI:
     def token(self) -> str | None:
         return get_current_token()
 
+    async def require_login(self, request: Request) -> str:
+        """Depends(sa.require_login) 使用实例配置的账号体系。"""
+        login_id, _ = await _authorize(request, login_type=self.login_type)
+        return login_id
+
+    async def optional_login(self, request: Request) -> str | None:
+        return await _optional_login(request, self.login_type)
+
+    async def current_device_id(self, request: Request) -> str | None:
+        await self.require_login(request)
+        return request.state.sa_device_id
+
+    async def bearer_login(
+        self,
+        request: Request,
+        credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    ) -> str:
+        """在 OpenAPI 声明 Bearer，实际读取仍遵循统一的 Token 配置。"""
+        del credentials
+        return await self.require_login(request)
+
+    def require_permission(
+        self, *permissions: str, mode: MatchMode = "OR"
+    ) -> Callable[[Request], Awaitable[str]]:
+        return check_permission(*permissions, mode=mode, login_type=self.login_type)
+
+    def require_role(
+        self, *roles: str, mode: MatchMode = "OR"
+    ) -> Callable[[Request], Awaitable[str]]:
+        return check_role(*roles, mode=mode, login_type=self.login_type)
+
+    def require_safe(self, business: str) -> Callable[[Request], Awaitable[str]]:
+        return check_safe(business, login_type=self.login_type)
+
+    def require_enabled(
+        self, service: str = "login", level: int = 1
+    ) -> Callable[[Request], Awaitable[str]]:
+        return check_disable(service, level, login_type=self.login_type)
+
     def _guard(
         self,
-        rule_factory: Callable[[], Any],
-        extra: Callable[[Any], Any] | None = None,
+        authorize: Callable[[Request], Awaitable[str]],
     ) -> Callable[[_F], _F]:
         def decorator(view: _F) -> _F:
             published, injected_name = _endpoint_signature(view)
@@ -194,19 +235,7 @@ class SaTokenFastAPI:
             @functools.wraps(view)
             async def wrapper(*args: Any, **kwargs: Any) -> Any:
                 request = _extract_request(args, kwargs)
-                ctx = StarletteHttpContext(request)
-                result = await run_auth_flow(
-                    ctx,
-                    get_manager(),
-                    rule_factory(),
-                    login_type=self.login_type,
-                )
-                request.state.sa_login_id = result.login_id
-                request.state.sa_token = result.token
-                if extra is not None:
-                    extra_result = extra(result)
-                    if inspect.isawaitable(extra_result):
-                        await extra_result
+                await authorize(request)
                 call_kwargs = dict(kwargs)
                 call_args = args
                 if injected_name is not None:
@@ -224,40 +253,28 @@ class SaTokenFastAPI:
     @property
     def check_login(self) -> Callable[[_F], _F]:
         """标准注解：``@sa.check_login``。"""
-        return self._guard(build_rule)
+        return self._guard(self.require_login)
 
     def check_permission(self, *permissions: str, mode: MatchMode = "OR") -> Callable[[_F], _F]:
         """标准注解：``@sa.check_permission("order:delete")``。"""
-        return self._guard(lambda: build_rule(permissions=list(permissions), mode=mode))
+        return self._guard(self.require_permission(*permissions, mode=mode))
 
     def check_role(self, *roles: str, mode: MatchMode = "OR") -> Callable[[_F], _F]:
-        return self._guard(lambda: build_rule(roles=list(roles), mode=mode))
+        return self._guard(self.require_role(*roles, mode=mode))
 
     def check_safe(self, business: str) -> Callable[[_F], _F]:
-        async def extra(result: Any) -> None:
-            await get_manager().stp(self.login_type).check_safe(result.token, business)
-
-        return self._guard(build_rule, extra=extra)
+        return self._guard(self.require_safe(business))
 
     def check_disable(self, service: str = "login", level: int = 1) -> Callable[[_F], _F]:
-        async def extra(result: Any) -> None:
-            await get_manager().stp(self.login_type).check_disable(
-                result.login_id,
-                service=service,
-                level=level,
-            )
-
-        return self._guard(build_rule, extra=extra)
+        return self._guard(self.require_enabled(service, level))
 
 
 # FastAPI 惯用扩展：Depends / Annotated。
 
 LoginId = Annotated[str, Depends(current_login_id)]
+DeviceId = Annotated[str | None, Depends(current_device_id)]
 OptionalLoginId = Annotated[str | None, Depends(current_login_id_or_none)]
 TokenValue = Annotated[str | None, Depends(current_token)]
-
-_bearer_scheme = HTTPBearer(auto_error=False)
-
 
 async def _bearer_login_id(
     request: Request,
@@ -352,4 +369,6 @@ async def authenticate_websocket(
         get_manager(), login_type=login_type
     ).authenticate(context)
     token = context.state["stp_token"]
+    websocket.state.sa_device_type = context.state["stp_device_type"]
+    websocket.state.sa_device_id = context.state["stp_device_id"]
     return login_id, token

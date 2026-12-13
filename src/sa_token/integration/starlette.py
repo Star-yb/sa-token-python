@@ -25,9 +25,9 @@ except ImportError as exc:  # pragma: no cover - 依赖缺失路径
 
 from ..adapter.http import HttpContext
 from ..adapter.path import PathAuthConfig
-from ..adapter.pipeline import build_rule, resolve_token, run_auth_flow, run_path_auth
-from ..context import get_current_login_id, set_current
-from ..exception import NotLoginException, NotLoginType, SaTokenException
+from ..adapter.pipeline import AuthResult, build_rule, resolve_token, run_auth_flow, run_path_auth
+from ..context import get_current_login_id, get_current_token, sa_token_context, set_current
+from ..exception import DisableException, NotLoginException, NotLoginType, SaTokenException
 from ..permission import MatchMode
 from ..stp_util import get_manager
 
@@ -43,6 +43,7 @@ __all__ = [
     "check_safe",
     "current_login_id",
     "current_login_id_or_none",
+    "current_device_id",
     "current_token",
 ]
 
@@ -82,6 +83,14 @@ def _error_response(exc: SaTokenException) -> Response:
     return JSONResponse(payload, status_code=exc.http_status)
 
 
+def _bind_request(request: Request, result: AuthResult, login_type: str) -> None:
+    request.state.sa_token = result.token
+    request.state.sa_login_id = result.login_id
+    request.state.sa_login_type = login_type if result.login_id is not None else None
+    request.state.sa_device_type = result.device_type
+    request.state.sa_device_id = result.device_id
+
+
 class SaTokenMiddleware(BaseHTTPMiddleware):
     """请求级中间件。
 
@@ -108,19 +117,19 @@ class SaTokenMiddleware(BaseHTTPMiddleware):
     ) -> Response:
         ctx = StarletteHttpContext(request)
         manager = get_manager()
-        try:
-            if self.path_auth is None:
-                resolve_token(ctx, manager)
-            else:
-                await run_path_auth(ctx, manager, self.path_auth, login_type=self.login_type)
-        except SaTokenException as exc:
-            return _error_response(exc)
+        with sa_token_context(None):
+            try:
+                if self.path_auth is None:
+                    result = AuthResult(token=resolve_token(ctx, manager), anonymous=True)
+                else:
+                    result = await run_path_auth(
+                        ctx, manager, self.path_auth, login_type=self.login_type
+                    )
+            except SaTokenException as exc:
+                return _error_response(exc)
 
-        request.state.sa_token = ctx.state.get("stp_token")
-        request.state.sa_login_id = ctx.state.get("stp_login_id")
-        if request.state.sa_login_id:
-            request.state.sa_login_type = self.login_type
-        return await call_next(request)
+            _bind_request(request, result, self.login_type)
+            return await call_next(request)
 
 
 async def sa_token_exception_handler(request: Request, exc: Exception) -> Response:
@@ -156,16 +165,16 @@ async def _authorize(
         and not roles
     ):
         cached_token = getattr(request.state, "sa_token", None)
-        return cached_login_id, cached_token if isinstance(cached_token, str) else None
+        if isinstance(cached_token, str):
+            set_current(cached_token, cached_login_id)
+            return cached_login_id, cached_token
 
     ctx = StarletteHttpContext(request)
     rule = build_rule(permissions=permissions, roles=roles, mode=mode)
     result = await run_auth_flow(ctx, get_manager(), rule, login_type=login_type)
     if result.login_id is None:
         raise NotLoginException(NotLoginType.NOT_TOKEN, login_type=login_type)
-    request.state.sa_login_id = result.login_id
-    request.state.sa_token = result.token
-    request.state.sa_login_type = login_type
+    _bind_request(request, result, login_type)
     return result.login_id, result.token
 
 
@@ -251,13 +260,22 @@ async def current_login_id(request: Request) -> str:
 
 async def current_login_id_or_none(request: Request) -> str | None:
     """Depends 扩展：未登录时返回 None。"""
-    ctx = StarletteHttpContext(request)
-    token = resolve_token(ctx, get_manager())
-    login_id = await get_manager().stp().get_login_id_or_none(token)
-    set_current(token, login_id)
-    request.state.sa_token = token
-    request.state.sa_login_id = login_id
+    return await _optional_login(request, "login")
+
+
+async def _optional_login(request: Request, login_type: str) -> str | None:
+    try:
+        login_id, _ = await _authorize(request, login_type=login_type)
+    except (NotLoginException, DisableException):
+        _bind_request(request, AuthResult(token=get_current_token(), anonymous=True), login_type)
+        return None
     return login_id
+
+
+async def current_device_id(request: Request) -> str | None:
+    """要求已登录；旧终端没有设备标识时返回 None。"""
+    await _authorize(request)
+    return request.state.sa_device_id
 
 
 async def current_token(request: Request) -> str | None:

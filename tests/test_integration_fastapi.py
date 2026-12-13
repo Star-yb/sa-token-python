@@ -5,19 +5,24 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import Annotated
+
 import pytest
 
 fastapi = pytest.importorskip("fastapi")
 
-from fastapi import Depends, FastAPI, Request, Response, WebSocket  # noqa: E402
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response, WebSocket  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 from sa_token import StpUtil  # noqa: E402
 from sa_token.adapter import PathAuthConfig  # noqa: E402
-from sa_token.context import get_current_login_id  # noqa: E402
+from sa_token.context import get_current_login_id, get_current_token, sa_token_context  # noqa: E402
 from sa_token.integration.fastapi import (  # noqa: E402
     BearerLoginId,
+    DeviceId,
+    LoginId,
     SaTokenFastAPI,
     SaTokenMiddleware,
     authenticate_websocket,
@@ -339,3 +344,143 @@ def test_fastapi_websocket_authentication(manager) -> None:
         test_client.websocket_connect(f"/ws?Authorization={token}") as websocket,
     ):
         assert websocket.receive_text() == "10001"
+
+
+def test_decorators_preserve_annotated_injection_validation_and_openapi(manager):
+    app = FastAPI()
+    sa = SaTokenFastAPI(app)
+
+    @app.get("/items")
+    @sa.check_login
+    @sa.check_permission("item:read")
+    async def items(
+        login_id: BearerLoginId,
+        page: Annotated[int, Query(alias="p", ge=1)],
+        req: Request,
+    ) -> dict:
+        return {"user": login_id, "page": page, "type": req.state.sa_login_type}
+
+    operation = app.openapi()["paths"]["/items"]["get"]
+    assert operation["security"] == [{"HTTPBearer": []}]
+    assert [p["name"] for p in operation["parameters"]] == ["p"]
+    token = asyncio.run(manager.stp().login("u"))
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as http:
+        assert http.get("/items?p=1").status_code == 401
+        assert http.get("/items?p=1", headers=headers).status_code == 403
+        asyncio.run(manager.stp().set_permissions("u", ["item:read"]))
+        assert http.get("/items?p=0", headers=headers).status_code == 422
+        assert http.get("/items?p=1", headers=headers).json() == {
+            "user": "u", "page": 1, "type": "login"
+        }
+
+
+def test_sync_decorator_with_login_id_alias(manager):
+    app = FastAPI()
+    sa = SaTokenFastAPI(app)
+
+    @app.get("/me")
+    @sa.check_login
+    def profile(user: LoginId) -> dict:
+        return {"user": user, "context": sa.login_id()}
+
+    token = asyncio.run(manager.stp().login("u"))
+    with TestClient(app) as http:
+        result = http.get("/me", headers={"Authorization": f"Bearer {token}"})
+        assert result.json() == {"user": "u", "context": "u"}
+
+
+def test_device_id_injection_and_websocket_use_checked_login(manager):
+    app = FastAPI()
+    sa = SaTokenFastAPI(app)
+
+    @app.get("/device")
+    @sa.check_login
+    async def device(request: Request, device_id: DeviceId):
+        return [device_id, request.state.sa_device_type]
+
+    @app.websocket("/ws-device")
+    async def ws(websocket: WebSocket):
+        await authenticate_websocket(websocket)
+        await websocket.accept()
+        await websocket.send_json([websocket.state.sa_device_id, websocket.state.sa_device_type])
+        await websocket.close()
+
+    token = asyncio.run(manager.stp().login("u", device="app", device_id="phone"))
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as http:
+        assert http.get("/device").status_code == 401
+        assert http.get("/device", headers=headers).json() == ["phone", "app"]
+        with http.websocket_connect("/ws-device", headers=headers) as connection:
+            assert connection.receive_json() == ["phone", "app"]
+
+
+def test_bound_router_dependencies_use_configured_login_type(manager):
+    app = FastAPI()
+    sa = SaTokenFastAPI(app, login_type="admin")
+    router = APIRouter(dependencies=[Depends(sa.require_role("editor"))])
+
+    @router.get("/article")
+    async def article(
+        request: Request, user: str = Depends(sa.require_permission("article:read"))
+    ):
+        return {"user": user, "type": request.state.sa_login_type}
+
+    @app.get("/maybe")
+    async def maybe(user: str | None = Depends(sa.optional_login)):
+        return {"user": user}
+
+    app.include_router(router)
+    admin = manager.stp("admin")
+    token = asyncio.run(admin.login("a"))
+    asyncio.run(admin.set_roles("a", ["editor"]))
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as http:
+        assert http.get("/maybe").json() == {"user": None}
+        assert http.get("/maybe", headers=headers).json() == {"user": "a"}
+        assert http.get("/article").status_code == 401
+        assert http.get("/article", headers=headers).status_code == 403
+        asyncio.run(admin.set_permissions("a", ["article:read"]))
+        assert http.get("/article", headers=headers).json() == {"user": "a", "type": "admin"}
+
+
+def test_admin_bearer_and_business_dependencies(manager):
+    app = FastAPI()
+    sa = SaTokenFastAPI(app, login_type="admin")
+
+    @app.post("/publish", dependencies=[
+        Depends(sa.require_enabled("publish")), Depends(sa.require_safe("publish"))
+    ])
+    async def publish(user: str = Depends(sa.bearer_login)):
+        return {"id": user}
+
+    assert app.openapi()["paths"]["/publish"]["post"]["security"] == [{"HTTPBearer": []}]
+    admin = manager.stp("admin")
+    token = asyncio.run(admin.login("editor"))
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as http:
+        assert http.post("/publish", headers=headers).json()["error"] == "NotSafeException"
+        asyncio.run(admin.open_safe(token, "publish", 60))
+        assert http.post("/publish", headers=headers).json() == {"id": "editor"}
+        asyncio.run(admin.disable("editor", 60, service="publish"))
+        assert http.post("/publish", headers=headers).json()["error"] == "DisableException"
+
+
+async def test_middleware_restores_context_after_success_and_error(manager):
+    token = await manager.stp().login("u")
+    middleware = SaTokenMiddleware(FastAPI(), path_auth=PathAuthConfig().login("/**"))
+
+    async def endpoint(request):
+        assert get_current_login_id() == "u"
+        return Response(status_code=204)
+
+    with sa_token_context("outer", "outer-id"):
+        for headers, status in [([], 401), ([(b"authorization", token.encode())], 204)]:
+            request = Request({
+                "type": "http", "method": "GET", "path": "/", "headers": headers,
+                "query_string": b"",
+            })
+            response = await middleware.dispatch(request, endpoint)
+            assert response.status_code == status
+            assert get_current_token() == "outer"
+            assert get_current_login_id() == "outer-id"

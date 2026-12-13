@@ -4,3 +4,16 @@
 - 修复并发登录时的共享、顶号和数量上限处理，过滤过期终端，修正多端 Session 续期、按设备下线及登录刷新参数传递。
 - 统一内存与 Redis 的立即过期占位语义，补充超时配置校验，修正 Django 装饰器上下文还原并将 Django 纳入 CI。
 - 更新 README 和回归测试。在 uv 隔离环境使用 Python 3.12.9 验证：254 项通过，1 条第三方弃用警告；Ruff 与 git diff --check 通过。Redis 使用 fakeredis 模拟。
+
+第二轮：框架适配
+
+- 上一轮改动已提交并推送到 main（6505a06）。
+- FastAPI 修复装饰器丢失 Annotated 参数约束、依赖及 OpenAPI 元数据的问题；补充按账号体系绑定的路由依赖，恢复 Starlette 中间件外层上下文。
+- Django 中间件支持同步与原生异步请求链，新增多账号、服务封禁、二级认证装饰器；新增 DRF 认证与权限类，同步更新 README 和 CI。
+- uv 隔离环境全量测试 267 项通过；Django 4.2、DRF 3.15、FastAPI 0.110.0 组合下 38 项适配测试通过。Ruff 和 git diff --check 通过。
+
+第三轮：设备管理和 Django Ninja
+
+- 增加可选设备 ID、显式设备信任、近期登录历史和按设备查询/下线，同步适配刷新、WebSocket、事件及同步 API。
+- 接入 Django Ninja 同步和异步原生认证、权限、角色、服务封禁、二级认证和 OpenAPI；FastAPI、Django、DRF 和 Ninja 共用已校验设备信息。
+- 更新 README、FastAPI 示例和 CI。uv 隔离环境全量测试 292 项通过，1 条第三方弃用警告；旧版框架组合（含 Ninja 1.3）43 项通过。FastAPI 双设备示例、Ruff 和 git diff --check 通过。Redis 由 fakeredis 模拟。

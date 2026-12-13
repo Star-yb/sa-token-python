@@ -32,6 +32,7 @@ token = await StpUtil.login(user_id)
 ## 特性
 
 - 🔐 **认证** — 登录 / 登出 / 双 Token 刷新，多端登录，踢人与顶号带明确原因
+- 📱 **设备管理** — 设备 ID、指定设备下线、可信设备和近期登录历史
 - 🛡️ **鉴权** — 权限与角色，支持通配符（`user:*`）和 AND / OR
 - 🛣️ **路径鉴权** — Ant 风格规则表，可按 GET / POST / PUT / DELETE 区分
 - 🧯 **防重放** — 服务端 Nonce、Refresh family 重放检测、Temp Token 原子消费
@@ -41,7 +42,7 @@ token = await StpUtil.login(user_id)
 - 🎨 **Token 风格** — uuid / random / hash / timestamp / tik / 有状态 JWT
 - 📦 **存储可插拔** — Memory（开发）/ Redis（生产）/ 自定义 `SaStorage`
 - 🎧 **事件** — 登录、登出、踢人、封禁等，载荷只带 token 指纹
-- 🌐 **框架适配** — FastAPI 优先；Starlette / Flask / Django 基础适配
+- 🌐 **框架适配** — FastAPI / Starlette、Django WSGI / ASGI、DRF、Django Ninja、Flask
 - 🎫 **OAuth2** — 授权码 + PKCE + client_credentials + introspection + 吊销
 - 🔑 **SSO** — 一次性 ticket、HMAC 签名与统一登出
 - 👥 **在线用户** — FastAPI WebSocket 鉴权、按设备推送、踢人即断连
@@ -58,7 +59,7 @@ pip install "sa-token-python[redis]"            # Redis 存储
 pip install "sa-token-python[jwt]"              # JWT token 风格
 ```
 
-默认安装已经带上三个框架的适配代码。FastAPI、Flask、Django、Starlette 请自行安装，例如 `pip install fastapi`。本包不会代为下载这些框架。导入对应模块时如果本机没有该框架，会抛出 `ImportError` 并提示安装命令。
+默认安装包含各框架的适配代码。FastAPI、Flask、Django、Starlette、Django REST Framework 和 Django Ninja 按需自行安装，例如 `pip install fastapi`。核心包不会自动安装 Web 框架。
 
 Redis 与 PyJWT 仍通过 extras 安装，也可组合为 `"sa-token-python[redis,jwt]"`。
 
@@ -268,6 +269,39 @@ await StpUtil.search_token_session("abc")   # 只返回已创建的有效 Token-
 终端查询和 Token 扫描排除过期、冻结及已下线的记录。Token 和 Token-Session ID
 属于敏感数据，查询结果不要直接发送给前端或写入日志。
 
+### 按设备管理登录
+
+`device` 是类型（例如 `web`），`device_id` 是业务分配的稳定设备标识（去掉首尾空白后
+1–128 字符）。同一用户的两台电脑可以分别登录、刷新和下线：
+
+```python
+office = await StpUtil.login_with_refresh(1000, device="web", device_id="office")
+home = await StpUtil.login(1000, device="web", device_id="home")
+assert await StpUtil.get_login_device_id(home) == "home"
+await StpUtil.kickout(1000, device_id="office")
+assert await StpUtil.is_login(home)
+
+history = await StpUtil.get_login_history(1000, device="web")
+```
+
+`logout`、`kickout`、`replaced`、终端查询和历史查询都支持按类型、按 ID 或两者的交集
+筛选。指定设备下线也会撤销其刷新令牌。`OnlineManager.register` 同时传入对应的
+`device` 和 `device_id`，即可按设备断开本进程连接。旧代码不传 ID 时保留原有类型语义；
+共享登录时有 ID 和无 ID 的设备不互相复用 Token。
+
+历史独立于 Session，按时间倒序，仅包含 `device`、`device_id`、`login_time`（毫秒）
+和 `shared`。共享登录也记一条，刷新不重复记录。历史写入失败不阻断登录，不替代审计日志。
+
+```python
+# 仅在业务完成额外身份确认后授信，默认 30 天，-1 表示永久。
+await StpUtil.trust_device(1000, "home", seconds=86400)
+trusted = await StpUtil.is_trusted_device(1000, "home")
+await StpUtil.untrust_device(1000, "home")
+```
+
+信任标记按账号体系、账号和设备 ID 隔离。设备 ID 不是身份凭证；标记不会自动放行登录、
+权限或二级认证。撤销信任和强制下线是两个独立操作，需要同时执行时分别调用。
+
 ---
 
 ## 配置
@@ -296,6 +330,8 @@ SaToken.builder() \
 | `is_concurrent` | `True` | 是否允许多端同时在线 |
 | `is_share` | `True` | 多端是否共享同一 token |
 | `max_login_count` | `12` | 最大同时在线数，`-1` 不限制 |
+| `login_history_limit` | `20` | 每个账号最多保留的登录记录数，`0` 关闭 |
+| `login_history_timeout` | `2592000` | 登录历史保留秒数，默认 30 天 |
 | `refresh_token_timeout` | `2592000` | 登录态 Refresh Token 有效期 |
 | `refresh_token_rotate` | `True` | 刷新时轮转 Refresh Token |
 | `refresh_token_reuse_detection` | `True` | 旧值重放时吊销整个 family |
@@ -311,7 +347,7 @@ Token 读取顺序全局唯一：**Header → Authorization 兜底 → Cookie �
 | `is_concurrent` | `is_share` | 行为 |
 | --- | --- | --- |
 | `False` | 忽略 | 默认顶掉同设备类型旧登录；`replaced_range="all_device"` 顶掉所有设备 |
-| `True` | `True` | 同设备类型复用同一 token |
+| `True` | `True` | 设备类型和设备 ID 都相同时复用同一 token |
 | `True` | `False` | 每端独立 token，互不影响 |
 
 ---
@@ -366,7 +402,7 @@ from sa_token.storage import MemoryStorage, RedisStorage
 from sa_token.integration.fastapi import SaTokenFastAPI, set_token_cookie
 
 SaToken.builder().storage(MemoryStorage()).set_option(is_write_cookie=True).build()
-SaToken.builder().storage(RedisStorage.from_url("redis://127.0.0.1:6379/0")).set_option(is_write_cookie=True).build()
+# 生产环境将上面的 MemoryStorage() 换成 RedisStorage.from_url(...)，只构建一次。
 
 app = FastAPI()
 sa = SaTokenFastAPI(app)
@@ -412,6 +448,43 @@ async def me(login_id: BearerLoginId) -> dict:
 async def get_order(order_id: str, _: str = Depends(check_permission("order:read"))) -> dict:
     return {"id": order_id}
 ```
+
+装饰器可以叠加使用，并保留 `Annotated` 中的依赖、Query 参数约束和 OpenAPI 信息。
+`LoginId`、`BearerLoginId` 等模块级别名使用默认账号体系 `login`。管理端等独立账号体系
+可以将实例依赖挂在 `APIRouter` 或单个接口上：
+
+```python
+from fastapi import APIRouter, Depends
+
+# 沿用已经注册中间件和异常处理器的 app，不重复安装中间件。
+admin = SaTokenFastAPI(login_type="admin")
+router = APIRouter(prefix="/admin", dependencies=[Depends(admin.require_role("editor"))])
+
+@router.get("/articles", dependencies=[Depends(admin.require_permission("article:read"))])
+async def articles(user_id: str = Depends(admin.bearer_login)):
+    return {"editor": user_id}
+
+app.include_router(router)
+```
+
+`Depends(admin.require_login)` 返回已校验的账号 ID；`admin.bearer_login` 还在 OpenAPI
+声明 Bearer 认证。`Depends(admin.optional_login)` 在未登录时返回 `None`。
+`admin.require_enabled("comment", level=2)` 和 `admin.require_safe("pay")` 可用于检查
+服务封禁与二级认证。登录时使用对应的 `StpUtil.logic("admin").login(...)` 并 `await`。
+
+### FastAPI 设备信息
+
+```python
+from sa_token.integration.fastapi import DeviceId, LoginId
+
+@app.get("/me/device")
+async def current_device(login_id: LoginId, device_id: DeviceId):
+    return {"login_id": login_id, "device_id": device_id}
+```
+
+`DeviceId` 要求登录，但允许旧终端的设备 ID 为 `None`。自定义账号体系可用
+`Depends(admin.current_device_id)`。鉴权结果也会写入 `request.state.sa_device_type` 和
+`request.state.sa_device_id`，WebSocket 握手成功后可从 `websocket.state` 读取同名字段。
 
 ### FastAPI WebSocket
 
@@ -478,7 +551,8 @@ def delete_order(order_id):
 Django 自带 `django.contrib.auth`（Session + User 模型）。本库**不是**去替换它，而是给 **纯 API / DRF** 项目提供与 FastAPI、Flask 一致的 Token 鉴权。模板站点继续用 Django Auth 即可。
 
 使用 Django 适配前请自行安装 Django：`pip install django`。同步视图使用 `StpUtilSync`，
-异步视图使用 `await StpUtil.xxx()`；鉴权装饰器支持两者，中间件本身为同步实现。
+异步视图使用 `await StpUtil.xxx()`。同一个中间件支持同步和异步请求链，
+异步链直接在当前事件循环执行鉴权。使用 Redis 时不要在多个事件循环之间共享同一异步客户端。
 
 ### 1. 启动时初始化
 
@@ -496,7 +570,7 @@ class MyappConfig(AppConfig):
         from sa_token.storage import MemoryStorage, RedisStorage
 
         SaToken.builder().storage(MemoryStorage()).timeout(86400).print_banner(False).build()
-        SaToken.builder().storage(RedisStorage.from_url("redis://127.0.0.1:6379/0")).timeout(86400).print_banner(False).build()
+        # 生产环境将 MemoryStorage() 换成 RedisStorage.from_url(...)。
 ```
 
 ### 2. 注册中间件
@@ -563,6 +637,18 @@ def update_user(request):
 
 装饰器失败时直接返回 401 / 403 JSON，不会进到视图函数。
 
+异步视图也能使用同一组装饰器。`login_type` 用于指定账号体系，默认值为 `"login"`。
+
+```python
+from sa_token.integration.django import check_disable, check_safe
+
+@check_permission("article:publish", login_type="admin")
+@check_disable("publish", level=2, login_type="admin")
+@check_safe("publish", login_type="admin")
+async def publish(request):
+    return JsonResponse({"id": request.sa_login_id, "type": request.sa_login_type})
+```
+
 ### 5. 路径规则表（可选）
 
 不想给每个 view 挂装饰器时，在初始化之后给模块级 `PATH_AUTH` 赋值，中间件就会按规则表强制鉴权：
@@ -584,17 +670,72 @@ sa_django.PATH_AUTH = (
 
 ### 6. 与 DRF 一起用
 
-中间件仍然生效。DRF ViewSet 上继续套同一个装饰器，或在 `initial()` / permission 类里调用 `StpUtilSync.check_login(request.sa_token)`。不要在 DRF 里再写一套 Header 解析。
-
-取当前用户：
+安装 `djangorestframework` 后，标准同步 `APIView` 和 `ViewSet` 可以直接声明
+`authentication_classes` 和 `permission_classes`，无需再注册 Django 中间件或叠加装饰器。
 
 ```python
-login_id = request.sa_login_id          # 中间件或装饰器已经校验过时
-# 或
-login_id = StpUtilSync.get_login_id(request.sa_token)
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from sa_token.integration.drf import SaTokenAuthentication, require_permission, require_role
+
+class ArticleView(APIView):
+    authentication_classes = [SaTokenAuthentication]
+    permission_classes = [
+        IsAuthenticated,
+        require_role("editor", "admin"),
+        require_permission("article:read", "article:write", mode="AND"),
+    ]
+
+    def get(self, request):
+        return Response({"id": request.user.login_id, "type": request.user.login_type})
 ```
 
-### 7. 不要和 Django Auth 混用同一套会话
+`request.user` 是轻量的 `SaTokenUser`，支持 `pk` 和 `is_authenticated`，不是 Django ORM 模型。
+`request.auth` 是原始 Token，不要写入日志或返回给前端。未携带 Token 时由 DRF 继续认证链；
+无效 Token 返回 401，封禁或权限不足返回 403。如果没有安装 `django.contrib.auth`，
+请在 `REST_FRAMEWORK` 设置中配置 `"UNAUTHENTICATED_USER": None`。
+
+角色与权限类支持 DRF 的 `|`、`&` 组合。使用独立账号体系时，继承 `SaTokenAuthentication`
+并设置类属性 `login_type = "admin"`，权限检查会跟随该体系。
+
+### 7. Django Ninja
+
+在 Django 项目安装 `django-ninja>=1.3`，按上文在 `AppConfig.ready()` 中初始化 Manager。
+可以在 `NinjaAPI`、`Router` 或单个路由使用原生 `auth`，无需额外安装 DRF。同步视图用
+`SaTokenAuth`，异步视图用 `AsyncSaTokenAuth`。
+
+```python
+from ninja import NinjaAPI
+from sa_token.integration.ninja import SaTokenAuth, AsyncSaTokenAuth
+
+api = NinjaAPI(auth=SaTokenAuth())
+
+@api.get("/health", auth=None)
+def health(request):
+    return {"ok": True}
+
+@api.get("/me")
+def me(request):
+    return {"id": request.auth, "device_id": request.sa_device_id}
+
+@api.post("/publish", auth=AsyncSaTokenAuth(
+    login_type="admin", roles="editor", permissions="article:publish",
+    service="publish", safe="publish",
+))
+async def publish(request):
+    return {"editor": request.auth}
+```
+
+Ninja 的 `request.auth` 为已校验的账号 ID（区别于 DRF 的原始 Token）。`roles` 和
+`permissions` 各自支持字符串或列表；列表内使用 `mode="OR"` 或 `"AND"`，两组之间必须
+同时满足。未登录返回 401，权限不足、封禁或未通过二级认证返回 403。OpenAPI 声明 Bearer，
+实际 Token 读取遵循统一配置。`auth=None` 仅关闭 Ninja 的认证，不覆盖 Django 中间件的路径规则。
+
+Django、DRF 和 Ninja 在鉴权成功后均可读取 `request.sa_login_id`、`request.sa_login_type`、
+`request.sa_device_type`、`request.sa_device_id`。设备信息取自登录记录，不读取客户端自报的设备头。
+
+### 8. 不要和 Django Auth 混用同一套会话
 
 | | Django Auth | sa-token-python |
 | --- | --- | --- |

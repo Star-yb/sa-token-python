@@ -110,6 +110,12 @@ class SaTokenConfig:
     extra: dict[str, Any] = field(default_factory=dict)
     """给扩展模块（OAuth2 / SSO / 在线用户）放自定义配置。"""
 
+    login_history_limit: int = 20
+    """每个账号最多保留的成功登录记录，0 关闭。"""
+
+    login_history_timeout: int = 2592000
+    """单条登录记录保留秒数，默认 30 天。"""
+
     def __post_init__(self) -> None:
         if not self.token_name or not self.token_name.strip():
             raise ValueError("token_name 不能为空")
@@ -119,6 +125,10 @@ class SaTokenConfig:
             raise ValueError(f"overflow_logout_mode 非法：{self.overflow_logout_mode!r}")
         if self.replaced_range not in get_args(ReplacedRange):
             raise ValueError(f"replaced_range 非法：{self.replaced_range!r}")
+        if type(self.login_history_limit) is not int or self.login_history_limit < 0:
+            raise ValueError("login_history_limit 必须是非负整数")
+        if type(self.login_history_timeout) is not int or self.login_history_timeout <= 0:
+            raise ValueError("login_history_timeout 必须是正整数")
         for name in (
             "timeout", "active_timeout", "offline_record_timeout",
             "perm_cache_timeout", "refresh_token_timeout",

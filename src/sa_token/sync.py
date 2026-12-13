@@ -17,7 +17,7 @@ from concurrent.futures import CancelledError as FuturesCancelledError
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Any, TypeVar
 
-from .model import TerminalInfo, TokenInfo
+from .model import LoginRecord, TerminalInfo, TokenInfo
 from .permission import MatchMode
 from .security import LoginTokenPair
 from .session import SaSession
@@ -117,6 +117,7 @@ class StpUtilSync:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
         timeout: int | None = None,
         active_timeout: int | None = None,
         tag: str | None = None,
@@ -127,6 +128,7 @@ class StpUtilSync:
             StpUtil.login(
                 login_id,
                 device=device,
+                device_id=device_id,
                 timeout=timeout,
                 active_timeout=active_timeout,
                 tag=tag,
@@ -140,6 +142,7 @@ class StpUtilSync:
         login_id: Any,
         *,
         device: str | None = None,
+        device_id: str | None = None,
         timeout: int | None = None,
         active_timeout: int | None = None,
         tag: str | None = None,
@@ -147,7 +150,8 @@ class StpUtilSync:
     ) -> LoginTokenPair:
         return run_sync(
             StpUtil.login_with_refresh(
-                login_id, device=device, timeout=timeout, active_timeout=active_timeout,
+                login_id, device=device, device_id=device_id,
+                timeout=timeout, active_timeout=active_timeout,
                 tag=tag, extra=extra,
             )
         )
@@ -157,32 +161,34 @@ class StpUtilSync:
         return run_sync(StpUtil.refresh_access_token(refresh_token))
 
     @staticmethod
-    def logout(login_id: Any, *, device: str | None = None) -> None:
-        run_sync(StpUtil.logout(login_id, device=device))
+    def logout(login_id: Any, *, device: str | None = None, device_id: str | None = None) -> None:
+        run_sync(StpUtil.logout(login_id, device=device, device_id=device_id))
 
     @staticmethod
     def logout_by_token(token: str | None = None) -> None:
         run_sync(StpUtil.logout_by_token(token))
 
     @staticmethod
-    def kickout(login_id: Any, *, device: str | None = None) -> None:
-        run_sync(StpUtil.kickout(login_id, device=device))
+    def kickout(login_id: Any, *, device: str | None = None, device_id: str | None = None) -> None:
+        run_sync(StpUtil.kickout(login_id, device=device, device_id=device_id))
 
     @staticmethod
     def kickout_by_token(token: str | None = None) -> None:
         run_sync(StpUtil.kickout_by_token(token))
 
     @staticmethod
-    def replaced(login_id: Any, *, device: str | None = None) -> None:
-        run_sync(StpUtil.replaced(login_id, device=device))
+    def replaced(login_id: Any, *, device: str | None = None, device_id: str | None = None) -> None:
+        run_sync(StpUtil.replaced(login_id, device=device, device_id=device_id))
 
     @staticmethod
     def replaced_by_token(token: str | None = None) -> None:
         run_sync(StpUtil.replaced_by_token(token))
 
     @staticmethod
-    def is_login_by_login_id(login_id: Any, *, device: str | None = None) -> bool:
-        return run_sync(StpUtil.is_login_by_login_id(login_id, device=device))
+    def is_login_by_login_id(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> bool:
+        return run_sync(StpUtil.is_login_by_login_id(login_id, device=device, device_id=device_id))
 
     @staticmethod
     def is_login(token: str | None = None) -> bool:
@@ -191,6 +197,10 @@ class StpUtilSync:
     @staticmethod
     def check_login(token: str | None = None) -> str:
         return run_sync(StpUtil.check_login(token))
+
+    @staticmethod
+    def check_login_info(token: str | None = None) -> TokenInfo:
+        return run_sync(StpUtil.check_login_info(token))
 
     @staticmethod
     def get_login_id(token: str | None = None) -> str:
@@ -374,8 +384,28 @@ class StpUtilSync:
         return run_sync(StpUtil.get_safe_time(token, business))
 
     @staticmethod
-    def get_terminal_list(login_id: Any, *, device: str | None = None) -> list[TerminalInfo]:
-        return run_sync(StpUtil.get_terminal_list(login_id, device=device))
+    def get_terminal_list(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> list[TerminalInfo]:
+        return run_sync(StpUtil.get_terminal_list(login_id, device=device, device_id=device_id))
+
+    @staticmethod
+    def get_login_history(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> list[LoginRecord]:
+        return run_sync(StpUtil.get_login_history(login_id, device=device, device_id=device_id))
+
+    @staticmethod
+    def trust_device(login_id: Any, device_id: str, seconds: int = 2592000) -> None:
+        run_sync(StpUtil.trust_device(login_id, device_id, seconds))
+
+    @staticmethod
+    def is_trusted_device(login_id: Any, device_id: str) -> bool:
+        return run_sync(StpUtil.is_trusted_device(login_id, device_id))
+
+    @staticmethod
+    def untrust_device(login_id: Any, device_id: str) -> None:
+        run_sync(StpUtil.untrust_device(login_id, device_id))
 
     @staticmethod
     def get_terminal_info(token: str | None = None) -> TerminalInfo | None:
@@ -386,12 +416,24 @@ class StpUtilSync:
         return run_sync(StpUtil.get_login_device_type(token))
 
     @staticmethod
-    def get_token_value_by_login_id(login_id: Any, *, device: str | None = None) -> str | None:
-        return run_sync(StpUtil.get_token_value_by_login_id(login_id, device=device))
+    def get_login_device_id(token: str | None = None) -> str | None:
+        return run_sync(StpUtil.get_login_device_id(token))
 
     @staticmethod
-    def get_token_value_list_by_login_id(login_id: Any, *, device: str | None = None) -> list[str]:
-        return run_sync(StpUtil.get_token_value_list_by_login_id(login_id, device=device))
+    def get_token_value_by_login_id(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> str | None:
+        return run_sync(
+            StpUtil.get_token_value_by_login_id(login_id, device=device, device_id=device_id)
+        )
+
+    @staticmethod
+    def get_token_value_list_by_login_id(
+        login_id: Any, *, device: str | None = None, device_id: str | None = None
+    ) -> list[str]:
+        return run_sync(
+            StpUtil.get_token_value_list_by_login_id(login_id, device=device, device_id=device_id)
+        )
 
     @staticmethod
     def search_token_value(keyword: str = "", *, start: int = 0, size: int = 100) -> list[str]:

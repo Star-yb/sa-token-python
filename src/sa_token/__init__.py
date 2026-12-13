@@ -30,7 +30,7 @@ from .exception import (
 )
 from .listener import Event, EventBus, EventData
 from .manager import SaToken, SaTokenBuilder, SaTokenManager, __version__
-from .model import TerminalInfo, TokenInfo
+from .model import LoginRecord, TerminalInfo, TokenInfo
 from .permission import has_element, vague_match
 from .security import (
     LoginTokenPair,
@@ -59,6 +59,7 @@ __all__ = [
     "NEVER_EXPIRE",
     "TokenInfo",
     "TerminalInfo",
+    "LoginRecord",
     "SaSession",
     "StpInterface",
     "LoginTokenPair",

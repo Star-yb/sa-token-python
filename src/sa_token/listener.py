@@ -46,6 +46,7 @@ class EventData:
     token_fingerprint: str | None = None
     timestamp: int = field(default_factory=now_ms)
     detail: dict[str, Any] = field(default_factory=dict)
+    device_id: str | None = None
 
 
 Listener = Callable[[EventData], Any | Awaitable[Any]]

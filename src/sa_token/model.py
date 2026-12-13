@@ -18,6 +18,7 @@ __all__ = [
     "DEFAULT_LOGIN_TYPE",
     "TokenInfo",
     "TerminalInfo",
+    "LoginRecord",
     "SessionData",
     "now_ms",
 ]
@@ -55,6 +56,7 @@ class TokenInfo:
     tag: str | None = None
     state: str | None = None
     offline_time: int | None = None
+    device_id: str | None = None
 
     @property
     def is_offline(self) -> bool:
@@ -95,6 +97,13 @@ class TerminalInfo:
     device: str = DEFAULT_DEVICE
     login_time: int = field(default_factory=now_ms)
     index: int = 0
+    device_id: str | None = None
+
+    def matches(self, device: str | None, device_id: str | None) -> bool:
+        """查询及下线时两个可选条件取交集。"""
+        return (device is None or device == self.device) and (
+            device_id is None or device_id == self.device_id
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,6 +112,16 @@ class TerminalInfo:
     def from_dict(cls, payload: dict[str, Any]) -> TerminalInfo:
         allowed = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in payload.items() if k in allowed})
+
+
+@dataclass(frozen=True)
+class LoginRecord:
+    """登录历史不保存任何凭证或业务扩展数据。"""
+
+    device: str
+    device_id: str | None
+    login_time: int = field(default_factory=now_ms)
+    shared: bool = False
 
 
 @dataclass

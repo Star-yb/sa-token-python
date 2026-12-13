@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 from typing import TYPE_CHECKING, Any
 
 from .context import get_current_token, set_current
@@ -107,6 +109,24 @@ class StpLogic:
     def _session_ttl(self) -> int | None:
         return None if self.config.timeout < 0 else self.config.timeout
 
+    async def _account_ttl(self, data: SessionData) -> int | None:
+        """账号索引至少保留到最后一个终端过期，永久终端退出后恢复普通 TTL。"""
+        default = self._session_ttl()
+        if default is None or not data.terminal_list:
+            return default
+        remaining = await asyncio.gather(
+            *(self.storage.ttl(self._token_key(t.token)) for t in data.terminal_list)
+        )
+        return None if -1 in remaining else max(default, *remaining)
+
+    async def _token_session_ttl(self, data: SessionData) -> int:
+        return await self.storage.ttl(self._token_key(data.id))
+
+    @staticmethod
+    def _validate_timeout(timeout: int, name: str = "timeout") -> None:
+        if type(timeout) is not int or timeout < -1 or (name == "timeout" and timeout == 0):
+            raise SaTokenException(f"{name} 非法：{timeout!r}")
+
     @staticmethod
     def normalize_login_id(login_id: Any) -> str:
         """统一成字符串并拒绝会破坏存储键的取值。"""
@@ -161,35 +181,45 @@ class StpLogic:
         await self.check_disable(normalized_id)
 
         effective_timeout = self.config.timeout if timeout is None else timeout
-        session = await self.get_session(normalized_id, create=True)
-        assert session is not None
+        self._validate_timeout(effective_timeout)
+        if active_timeout is not None:
+            self._validate_timeout(active_timeout, "active_timeout")
+        for attempt in range(12):
+            session = await self.get_session(normalized_id, create=True)
+            if session is None:
+                raise SaTokenException("无法创建账号会话，请检查 timeout 配置")
+            if self.config.is_concurrent and self.config.is_share:
+                shared = await self._shared_token(session, device_name)
+                if shared is not None:
+                    return shared
 
-        reused_token = await self._apply_concurrent_policy(session, normalized_id, device_name)
-        if reused_token is not None:
-            return reused_token
-
-        token, info = await self._allocate_token(
-            normalized_id,
-            device_name,
-            effective_timeout,
-            active_timeout,
-            tag,
-            extra,
-            token_value,
-        )
-        await self._touch_active(token, effective_timeout, info)
-
-        session.raw.history_terminal_count += 1
-        session.raw.terminal_list.append(
-            TerminalInfo(
-                token=token,
-                device=device_name,
-                index=session.raw.history_terminal_count,
+            session.raw.terminal_list = await self._live_terminals(session)
+            token, info = await self._allocate_token(
+                normalized_id, device_name, effective_timeout, active_timeout,
+                tag, extra, token_value,
             )
-        )
-        await self._enforce_max_login_count(session)
-        await session.save()
+            committed = False
+            try:
+                await self._touch_active(token, effective_timeout, info)
+                replaced, overflow = self._plan_login(session, token, device_name)
+                committed = await session._try_save()
+            finally:
+                if not committed:
+                    await self._destroy_token(token)
+            if committed:
+                break
+            # 避免同一批请求在下一轮再次同时争抢快照。
+            await asyncio.sleep(random.uniform(0.001, 0.005) * (attempt + 1))
+        else:
+            raise SaTokenException("登录并发冲突，请稍后重试")
 
+        # 仅提交成功的请求能让旧终端下线，冲突重试不能重复发送事件。
+        if replaced:
+            await self._retire_terminals(session.id, replaced, NotLoginType.BE_REPLACED)
+            scope = None if self.config.replaced_range == "all_device" else device_name
+            await self._emit(Event.REPLACED, login_id=normalized_id, device=scope)
+        if overflow:
+            await self._retire_overflow(normalized_id, overflow)
         await self._emit(Event.LOGIN, login_id=normalized_id, device=device_name, token=token)
         return token
 
@@ -251,77 +281,67 @@ class StpLogic:
             raise SaTokenException("指定的 token_value 已被占用")
         raise SaTokenException("无法分配唯一 token，请检查自定义 TokenStrategy")
 
-    async def _apply_concurrent_policy(
-        self,
-        session: SaSession,
-        login_id: str,
-        device: str,
-    ) -> str | None:
-        """按 is_concurrent / is_share 处理已有登录，返回可复用的 token。"""
-        if not self.config.is_concurrent:
-            # 不允许并发在线：旧登录一律顶下线。
-            scope_all = self.config.replaced_range == "all_device"
-            await self._offline_terminals(
-                session,
-                login_id,
-                device=None if scope_all else device,
-                state=NotLoginType.BE_REPLACED,
-            )
-            return None
-
-        if not self.config.is_share:
-            return None
-
-        # 共享模式：同设备类型复用同一个 token，前提是它仍然有效。
-        for terminal in session.raw.terminal_list:
+    async def _shared_token(self, session: SaSession, device: str) -> str | None:
+        for terminal in reversed(session.raw.terminal_list):
             if terminal.device != device:
                 continue
-            info = await self._read_token_info(terminal.token)
-            if info is not None and not info.is_offline:
+            info = await self._live_info(terminal.token)
+            if info is not None and info.login_id == session.id and info.device == device:
+                await self._renew(terminal.token, info)
                 return terminal.token
         return None
 
-    async def _enforce_max_login_count(self, session: SaSession) -> None:
-        limit = self.config.max_login_count
-        if limit is None or limit <= 0:
-            return
-        overflow = len(session.raw.terminal_list) - limit
-        if overflow <= 0:
-            return
+    async def _live_terminals(
+        self, session: SaSession, device: str | None = None
+    ) -> list[TerminalInfo]:
+        terminals = [
+            item for item in session.raw.terminal_list if device is None or item.device == device
+        ]
+        infos = await asyncio.gather(*(self._live_info(item.token) for item in terminals))
+        return [
+            item for item, info in zip(terminals, infos, strict=True)
+            if info is not None and info.login_id == session.id and info.device == item.device
+        ]
 
+    def _plan_login(
+        self, session: SaSession, token: str, device: str
+    ) -> tuple[list[TerminalInfo], list[TerminalInfo]]:
+        """基于同一个会话快照计算顶号、终端序号及超限淘汰，不写存储。"""
+        data = session.raw
+        replaced = []
+        if not self.config.is_concurrent:
+            all_devices = self.config.replaced_range == "all_device"
+            replaced = [t for t in data.terminal_list if all_devices or t.device == device]
+            data.terminal_list = [
+                t for t in data.terminal_list if not all_devices and t.device != device
+            ]
+        data.history_terminal_count += 1
+        data.terminal_list.append(
+            TerminalInfo(token=token, device=device, index=data.history_terminal_count)
+        )
+        limit = self.config.max_login_count
+        if limit is None or limit <= 0 or len(data.terminal_list) <= limit:
+            return replaced, []
+        overflow, data.terminal_list = data.terminal_list[:-limit], data.terminal_list[-limit:]
+        return replaced, overflow
+
+    async def _retire_overflow(self, login_id: str, terminals: list[TerminalInfo]) -> None:
         mode = self.config.overflow_logout_mode
         state = {
             "kickout": NotLoginType.KICK_OUT,
             "replaced": NotLoginType.BE_REPLACED,
         }.get(mode)
-        # 终端列表按登录时间追加，队首即最旧的登录。
-        for terminal in session.raw.terminal_list[:overflow]:
-            if state is None:
-                await self._destroy_token(terminal.token)
-            else:
-                await self._mark_token_offline(terminal.token, state)
-        session.raw.terminal_list = session.raw.terminal_list[overflow:]
+        await self._retire_terminals(login_id, terminals, state)
+        for terminal in terminals:
+            await self._emit(
+                Event(mode), login_id=login_id, device=terminal.device, token=terminal.token
+            )
 
     # ------------------------------------------------------------------ 登出 / 踢人
 
     async def logout(self, login_id: Any, *, device: str | None = None) -> None:
         """主动登出：token 记录直接删除，不留下线原因。"""
-        normalized_id = self.normalize_login_id(login_id)
-        session = await self.get_session(normalized_id, create=False)
-        if session is None:
-            if device is None:
-                await self._manager.refresh_tokens.revoke_all_for_login(
-                    self.login_type, normalized_id
-                )
-            return
-        removed = await self._remove_terminals(session, device, destroy=True)
-        await self._save_or_drop_session(session, normalized_id)
-        if device is None:
-            await self._manager.refresh_tokens.revoke_all_for_login(
-                self.login_type, normalized_id
-            )
-        if removed:
-            await self._emit(Event.LOGOUT, login_id=normalized_id, device=device)
+        await self._offline_by_login_id(login_id, device, None, Event.LOGOUT)
 
     async def logout_by_token(
         self, token: str | None = None, *, revoke_refresh: bool = True
@@ -332,7 +352,7 @@ class StpLogic:
             return
         info = await self._read_token_info(token)
         if revoke_refresh:
-            await self._manager.refresh_tokens.revoke_for_access(token)
+            await self._manager.refresh_tokens.revoke_for_access(token, login_type=self.login_type)
         await self._destroy_token(token)
         if info is None:
             return
@@ -341,7 +361,7 @@ class StpLogic:
             session.raw.terminal_list = [
                 terminal for terminal in session.raw.terminal_list if terminal.token != token
             ]
-            await self._save_or_drop_session(session, info.login_id)
+            await self._save_or_drop_session(session)
         await self._emit(
             Event.LOGOUT, login_id=info.login_id, device=info.device, token=token
         )
@@ -352,22 +372,31 @@ class StpLogic:
 
     async def kickout_by_token(self, token: str | None = None) -> None:
         """按 token 踢人，保留 ``KICK_OUT`` 原因并移除对应终端。"""
+        await self._offline_by_token(token, NotLoginType.KICK_OUT, Event.KICKOUT)
+
+    async def replaced_by_token(self, token: str | None = None) -> None:
+        """仅将指定终端标记为被顶下线。"""
+        await self._offline_by_token(token, NotLoginType.BE_REPLACED, Event.REPLACED)
+
+    async def _offline_by_token(
+        self, token: str | None, state: NotLoginType, event: Event
+    ) -> None:
         token = token or get_current_token()
         if not token:
             return
         info = await self._read_token_info(token)
-        if info is None:
+        await self._manager.refresh_tokens.revoke_for_access(token, login_type=self.login_type)
+        if info is None or info.is_offline:
             return
-        await self._manager.refresh_tokens.revoke_for_access(token)
-        await self._mark_token_offline(token, NotLoginType.KICK_OUT)
+        await self._mark_token_offline(token, state)
         session = await self.get_session(info.login_id, create=False)
         if session is not None:
             session.raw.terminal_list = [
                 terminal for terminal in session.raw.terminal_list if terminal.token != token
             ]
-            await self._save_or_drop_session(session, info.login_id)
+            await self._save_or_drop_session(session)
         await self._emit(
-            Event.KICKOUT,
+            event,
             login_id=info.login_id,
             device=info.device,
             token=token,
@@ -381,82 +410,52 @@ class StpLogic:
         self,
         login_id: Any,
         device: str | None,
-        state: NotLoginType,
+        state: NotLoginType | None,
         event: Event,
     ) -> None:
         normalized_id = self.normalize_login_id(login_id)
         session = await self.get_session(normalized_id, create=False)
+        await self._manager.refresh_tokens.revoke_all_for_login(
+            self.login_type, normalized_id, device=device,
+            logout_access=session is None and state is None,
+        )
         if session is None:
-            if device is None:
-                await self._manager.refresh_tokens.revoke_all_for_login(
-                    self.login_type, normalized_id, logout_access=False
-                )
             return
-        offline_count = await self._offline_terminals(session, normalized_id, device, state)
-        await self._save_or_drop_session(session, normalized_id)
-        if device is None:
-            # 离线原因已经写进 access token；family 吊销只作废 refresh，不能再
-            # logout 把记录删掉，否则客户端会看到 INVALID_TOKEN。
-            await self._manager.refresh_tokens.revoke_all_for_login(
-                self.login_type, normalized_id, logout_access=False
-            )
-        if offline_count:
+        matched = [
+            t for t in session.raw.terminal_list if device is None or t.device == device
+        ]
+        await self._retire_terminals(normalized_id, matched, state, revoke_refresh=False)
+        session.raw.terminal_list = [
+            t for t in session.raw.terminal_list if device is not None and t.device != device
+        ]
+        await self._save_or_drop_session(session)
+        if matched:
             await self._emit(event, login_id=normalized_id, device=device)
 
-    async def _offline_terminals(
+    async def _retire_terminals(
         self,
-        session: SaSession,
         login_id: str,
-        device: str | None,
-        state: NotLoginType,
-    ) -> int:
-        """把匹配的终端标记为下线状态，并从终端列表移除。"""
-        matched = [
-            terminal
-            for terminal in session.raw.terminal_list
-            if device is None or terminal.device == device
-        ]
-        for terminal in matched:
-            await self._mark_token_offline(terminal.token, state)
-        if matched:
-            removed = {terminal.token for terminal in matched}
-            session.raw.terminal_list = [
-                terminal
-                for terminal in session.raw.terminal_list
-                if terminal.token not in removed
-            ]
-        return len(matched)
-
-    async def _remove_terminals(
-        self,
-        session: SaSession,
-        device: str | None,
+        terminals: list[TerminalInfo],
+        state: NotLoginType | None,
         *,
-        destroy: bool,
-    ) -> int:
-        matched = [
-            terminal
-            for terminal in session.raw.terminal_list
-            if device is None or terminal.device == device
-        ]
-        for terminal in matched:
-            if destroy:
+        revoke_refresh: bool = True,
+    ) -> None:
+        for terminal in terminals:
+            info = await self._read_token_info(terminal.token)
+            if info is None or info.login_id != login_id or info.is_offline:
+                continue
+            if revoke_refresh:
+                await self._manager.refresh_tokens.revoke_for_access(
+                    terminal.token, login_type=self.login_type
+                )
+            if state is None:
                 await self._destroy_token(terminal.token)
-        if matched:
-            removed = {terminal.token for terminal in matched}
-            session.raw.terminal_list = [
-                terminal
-                for terminal in session.raw.terminal_list
-                if terminal.token not in removed
-            ]
-        return len(matched)
+            else:
+                await self._mark_token_offline(terminal.token, state)
 
-    async def _save_or_drop_session(self, session: SaSession, login_id: str) -> None:
+    async def _save_or_drop_session(self, session: SaSession) -> None:
         """没有终端在线且未配置保留时，顺手清掉 Account-Session。"""
-        if not session.raw.terminal_list and not self.config.is_logout_keep_session:
-            await self.storage.delete(self._session_key(login_id))
-            return
-        await session.save()
+        await session.save(drop_if_empty=not self.config.is_logout_keep_session)
 
     async def _destroy_token(self, token: str) -> None:
         await self.storage.delete(self._token_key(token))
@@ -539,20 +538,34 @@ class StpLogic:
             return None
         return TokenInfo.from_json(raw)
 
-    async def _write_token_info(self, token: str, info: TokenInfo, timeout: int | None) -> None:
-        await self.storage.set(self._token_key(token), info.to_json(), timeout)
-
-    async def _check_active_timeout(self, token: str, info: TokenInfo) -> None:
-        active_timeout = (
+    def _active_limit(self, info: TokenInfo) -> int:
+        return (
             info.active_timeout
             if self.config.dynamic_active_timeout and info.active_timeout is not None
             else self.config.active_timeout
         )
-        if active_timeout is None or active_timeout < 0:
-            return
+
+    async def _last_active(self, token: str, info: TokenInfo) -> int:
         raw = await self.storage.get(self._last_active_key(token))
-        last_active = int(raw) if raw and raw.isdigit() else info.active_time
-        if now_ms() - last_active > active_timeout * 1000:
+        return int(raw) if raw and raw.isdigit() else info.active_time
+
+    async def _active_remaining_ms(self, token: str, info: TokenInfo) -> int | None:
+        limit = self._active_limit(info)
+        if limit < 0:
+            return None
+        return limit * 1000 - (now_ms() - await self._last_active(token, info))
+
+    async def _live_info(self, token: str) -> TokenInfo | None:
+        """只读查询，不能让后台列表刷新活跃时间或改写当前请求身份。"""
+        info = await self._read_token_info(token)
+        if info is None or info.is_offline:
+            return None
+        remaining = await self._active_remaining_ms(token, info)
+        return None if remaining is not None and remaining < 0 else info
+
+    async def _check_active_timeout(self, token: str, info: TokenInfo) -> None:
+        remaining = await self._active_remaining_ms(token, info)
+        if remaining is not None and remaining < 0:
             await self._mark_token_offline(token, NotLoginType.TOKEN_FREEZE)
             raise NotLoginException(
                 NotLoginType.TOKEN_FREEZE, login_type=self.login_type, token=token
@@ -562,15 +575,10 @@ class StpLogic:
         self,
         token: str,
         timeout: int | None,
-        info: TokenInfo | None = None,
+        info: TokenInfo,
     ) -> None:
-        per_token = info.active_timeout if info is not None else None
-        if self.config.dynamic_active_timeout and per_token is not None and per_token >= 0:
+        if self._active_limit(info) >= 0:
             await self.storage.set(self._last_active_key(token), str(now_ms()), timeout)
-            return
-        if self.config.active_timeout < 0:
-            return
-        await self.storage.set(self._last_active_key(token), str(now_ms()), timeout)
 
     async def _renew(self, token: str, info: TokenInfo) -> None:
         """续期在校验通过后同步执行。
@@ -580,58 +588,120 @@ class StpLogic:
         它省下的那点延迟。
         """
         timeout = info.timeout if info.timeout is not None else self.config.timeout
-        if timeout is not None and timeout >= 0:
-            await self._touch_active(token, timeout, info)
-        if not self.config.auto_renew or timeout is None or timeout < 0:
+        await self._touch_active(token, timeout, info)
+        if not self.config.auto_renew or timeout < 0:
             return
         remaining = await self.storage.ttl(self._token_key(token))
-        if remaining >= 0 and remaining > timeout // 2:
+        if remaining < 0 or remaining > timeout // 2:
             return
-        await self.storage.expire(self._token_key(token), timeout)
-        await self.storage.expire(self._session_key(info.login_id), timeout)
-        await self.storage.expire(self._token_session_key(token), timeout)
-        await self._emit(Event.RENEW, login_id=info.login_id, token=token, timeout=timeout)
+        await self.renew_timeout(token, timeout)
 
     async def renew_timeout(self, token: str, timeout: int) -> bool:
-        """手动续签指定 token。"""
-        info = await self._read_token_info(token)
-        if info is None or info.is_offline:
+        """手动续签指定 token，不重置最后活跃时间，也不缩短其它终端的索引。"""
+        self._validate_timeout(timeout)
+        key = self._token_key(token)
+        raw = await self.storage.get(key)
+        info = TokenInfo.from_json(raw) if raw else None
+        if not raw or info is None or info.is_offline:
             return False
+        remaining = await self._active_remaining_ms(token, info)
+        if remaining is not None and remaining < 0:
+            return False
+        previous_timeout = info.timeout
         info.timeout = timeout
-        await self._write_token_info(token, info, timeout)
-        await self.storage.expire(self._session_key(info.login_id), timeout)
+        if not await self.storage.compare_and_set(key, raw, info.to_json(), timeout):
+            return False
+        session_key = self._session_key(info.login_id)
+        session_ttl = await self.storage.ttl(session_key)
+        if session_ttl >= 0 and (timeout == -1 or session_ttl < timeout):
+            await self.storage.expire(session_key, timeout)
+        elif session_ttl == -1 and previous_timeout == -1 and timeout > 0:
+            # 最后一个永久登录改回限时后，按所有剩余终端重算，不留下永久索引。
+            session = await self.get_session(info.login_id, create=False)
+            if session is not None:
+                await session.save()
+        await self.storage.expire(self._token_session_key(token), timeout)
+        await self.storage.expire(self._last_active_key(token), timeout)
+        await self._emit(Event.RENEW, login_id=info.login_id, token=token, timeout=timeout)
         return True
+
+    async def get_token_timeout(self, token: str | None = None) -> int:
+        """剩余有效秒数；-1 永久，-2 不存在或已下线。"""
+        token = token or get_current_token()
+        if not token or await self._live_info(token) is None:
+            return -2
+        return await self.storage.ttl(self._token_key(token))
+
+    async def get_token_active_timeout(self, token: str | None = None) -> int:
+        """距冻结的剩余秒数；-1 未启用，-2 无效或已冻结。"""
+        token = token or get_current_token()
+        info = await self._read_token_info(token) if token else None
+        if not token or info is None or info.is_offline:
+            return -2
+        remaining = await self._active_remaining_ms(token, info)
+        if remaining is None:
+            return -1
+        return -2 if remaining < 0 else (remaining + 999) // 1000
+
+    async def get_token_last_active_time(self, token: str | None = None) -> int | None:
+        """最后记录的活跃时间（毫秒时间戳）；未启用活跃跟踪时返回 None。"""
+        token = token or get_current_token()
+        info = await self._live_info(token) if token else None
+        if not token or info is None or self._active_limit(info) < 0:
+            return None
+        return await self._last_active(token, info)
+
+    async def get_session_timeout(self, login_id: Any) -> int:
+        return await self.storage.ttl(self._session_key(self.normalize_login_id(login_id)))
+
+    async def get_token_session_timeout(self, token: str | None = None) -> int:
+        token = token or get_current_token()
+        if not token or await self._live_info(token) is None:
+            return -2
+        return await self.storage.ttl(self._token_session_key(token))
 
     # ------------------------------------------------------------------ Session
 
-    async def get_session(self, login_id: Any, *, create: bool = True) -> SaSession | None:
-        normalized_id = self.normalize_login_id(login_id)
-        key = self._session_key(normalized_id)
-        raw = await self.storage.get(key)
-        data = SessionData.from_json(raw) if raw else None
-        if data is None:
+    async def _load_session(
+        self, key: str, identifier: str, *, create: bool, token_session: bool = False
+    ) -> SaSession | None:
+        resolve_ttl = self._token_session_ttl if token_session else self._account_ttl
+        for _ in range(12):
+            raw = await self.storage.get(key)
+            data = SessionData.from_json(raw) if raw else None
+            if data is not None:
+                break
             if not create:
                 return None
-            data = SessionData(id=normalized_id)
-            raw = data.to_json()
-            await self.storage.set(key, raw, self._session_ttl())
-        return SaSession(self.storage, key, data, self._session_ttl(), loaded_raw=raw)
+            data = SessionData(id=identifier)
+            ttl = await resolve_ttl(data)
+            if ttl in (-2, 0):
+                return None
+            payload = data.to_json()
+            if raw is None:
+                created = await self.storage.set_if_absent(key, payload, ttl)
+            else:
+                created = await self.storage.compare_and_set(key, raw, payload, ttl)
+            if created:
+                raw = payload
+                break
+        else:
+            raise SaTokenException("会话并发创建失败")
+        return SaSession(self.storage, key, data, None, loaded_raw=raw, resolve_ttl=resolve_ttl)
+
+    async def get_session(self, login_id: Any, *, create: bool = True) -> SaSession | None:
+        normalized_id = self.normalize_login_id(login_id)
+        return await self._load_session(
+            self._session_key(normalized_id), normalized_id, create=create
+        )
 
     async def get_token_session(self, token: str | None = None) -> SaSession | None:
         token = token or get_current_token()
-        if not token:
+        if not token or await self._live_info(token) is None:
             return None
-        info = await self._read_token_info(token)
-        if info is None or info.is_offline:
-            return None
-        key = self._token_session_key(token)
-        raw = await self.storage.get(key)
-        data = SessionData.from_json(raw) if raw else None
-        if data is None:
-            data = SessionData(id=token)
-            raw = data.to_json()
-            await self.storage.set(key, raw, info.timeout)
-        return SaSession(self.storage, key, data, info.timeout, loaded_raw=raw)
+        return await self._load_session(
+            self._token_session_key(token), token, create=True, token_session=True
+        )
 
     async def delete_session(self, login_id: Any) -> None:
         normalized_id = self.normalize_login_id(login_id)
@@ -869,10 +939,7 @@ class StpLogic:
         await self.storage.set(self._safe_key(token, business), str(now_ms()), seconds)
 
     async def is_safe(self, token: str | None, business: str) -> bool:
-        token = token or get_current_token()
-        if not token:
-            return False
-        return await self.storage.exists(self._safe_key(token, business))
+        return await self.get_safe_time(token, business) != -2
 
     async def check_safe(self, token: str | None, business: str) -> None:
         if not await self.is_safe(token, business):
@@ -880,6 +947,12 @@ class StpLogic:
 
     async def close_safe(self, token: str, business: str) -> None:
         await self.storage.delete(self._safe_key(token, business))
+
+    async def get_safe_time(self, token: str | None, business: str) -> int:
+        token = token or get_current_token()
+        if not token or await self._live_info(token) is None:
+            return -2
+        return await self.storage.ttl(self._safe_key(token, business))
 
     # ------------------------------------------------------------------ 查询
 
@@ -892,11 +965,35 @@ class StpLogic:
         session = await self.get_session(login_id, create=False)
         if session is None:
             return []
-        return [
-            terminal
-            for terminal in session.raw.terminal_list
-            if device is None or terminal.device == device
-        ]
+        return await self._live_terminals(session, device)
+
+    async def is_login_by_login_id(self, login_id: Any, *, device: str | None = None) -> bool:
+        """查询账号是否有可用的登录终端，不触发续期。"""
+        if await self.is_disable(login_id):
+            return False
+        return bool(await self.get_terminal_list(login_id, device=device))
+
+    async def get_token_value_by_login_id(
+        self, login_id: Any, *, device: str | None = None
+    ) -> str | None:
+        """与 Sa-Token 一致，多端并存时返回最后登录的有效终端。"""
+        terminals = await self.get_terminal_list(login_id, device=device)
+        return terminals[-1].token if terminals else None
+
+    async def get_terminal_info(self, token: str | None = None) -> TerminalInfo | None:
+        token = token or get_current_token()
+        info = await self._live_info(token) if token else None
+        if info is None:
+            return None
+        session = await self.get_session(info.login_id, create=False)
+        if session is None:
+            return None
+        return next((t for t in session.raw.terminal_list if t.token == token), None)
+
+    async def get_login_device_type(self, token: str | None = None) -> str | None:
+        token = token or get_current_token()
+        info = await self._live_info(token) if token else None
+        return info.device if info else None
 
     async def get_token_value_list_by_login_id(
         self,
@@ -919,17 +1016,7 @@ class StpLogic:
 
         依赖存储的 ``scan``，在大规模 Redis 上属于重操作，不要放进请求热路径。
         """
-        prefix = f"{self.config.key_prefix(self.login_type)}token:"
-        pattern = f"{prefix}*{_escape_glob(keyword)}*" if keyword else f"{prefix}*"
-        found: list[str] = []
-        cursor: str | None = None
-        while True:
-            cursor, keys = await self.storage.scan(pattern, cursor, 200)
-            found.extend(key[len(prefix) :] for key in keys)
-            if cursor is None:
-                break
-        found.sort()
-        return found[start : start + size] if size > 0 else found[start:]
+        return await self._search("token", keyword, start, size)
 
     async def search_session(
         self,
@@ -939,14 +1026,33 @@ class StpLogic:
         size: int = 100,
     ) -> list[str]:
         """管理端用：扫描 Account-Session ID。"""
-        prefix = f"{self.config.key_prefix(self.login_type)}session:"
+        return await self._search("session", keyword, start, size)
+
+    async def search_token_session(
+        self, keyword: str = "", *, start: int = 0, size: int = 100
+    ) -> list[str]:
+        """仅列出已创建且仍有效的 Token-Session，不创建新会话。"""
+        return await self._search("token-session", keyword, start, size)
+
+    async def _search(self, kind: str, keyword: str, start: int, size: int) -> list[str]:
+        prefix = f"{self.config.key_prefix(self.login_type)}{kind}:"
         pattern = f"{prefix}*{_escape_glob(keyword)}*" if keyword else f"{prefix}*"
-        found: list[str] = []
+        found: set[str] = set()
         cursor: str | None = None
         while True:
             cursor, keys = await self.storage.scan(pattern, cursor, 200)
-            found.extend(key[len(prefix) :] for key in keys)
+            ids = [key[len(prefix) :] for key in keys if key.startswith(prefix)]
+            if kind == "session":
+                found.update(ids)
+            else:
+                # SCAN 的 count 只是提示，不能按整页大小同时占用 Redis 连接。
+                for offset in range(0, len(ids), 8):
+                    batch = ids[offset : offset + 8]
+                    infos = await asyncio.gather(*(self._live_info(token) for token in batch))
+                    found.update(
+                        t for t, info in zip(batch, infos, strict=True) if info is not None
+                    )
             if cursor is None:
                 break
-        found.sort()
-        return found[start : start + size] if size > 0 else found[start:]
+        ordered = sorted(found)
+        return ordered[start : start + size] if size > 0 else ordered[start:]

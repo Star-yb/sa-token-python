@@ -22,7 +22,7 @@ except ImportError as exc:  # pragma: no cover - 依赖缺失路径
 from ..adapter.http import HttpContext
 from ..adapter.path import PathAuthConfig
 from ..adapter.pipeline import build_rule, resolve_token, run_auth_flow, run_path_auth
-from ..context import clear_current, set_current
+from ..context import clear_current, sa_token_context, set_current
 from ..exception import SaTokenException
 from ..permission import MatchMode
 from ..stp_util import get_manager
@@ -120,11 +120,8 @@ def _bind_and_call(
 ) -> Any:
     request.sa_login_id = result.login_id
     request.sa_token = result.token
-    set_current(result.token, result.login_id)
-    try:
+    with sa_token_context(result.token, result.login_id):
         return view(request, *args, **kwargs)
-    finally:
-        clear_current()
 
 
 def _guard(rule_factory: Callable[[], Any]) -> Callable[[_F], _F]:
@@ -134,17 +131,15 @@ def _guard(rule_factory: Callable[[], Any]) -> Callable[[_F], _F]:
             @functools.wraps(view)
             async def async_wrapper(request: Any, *args: Any, **kwargs: Any) -> Any:
                 ctx = DjangoHttpContext(request)
-                try:
-                    result = await run_auth_flow(ctx, get_manager(), rule_factory())
-                except SaTokenException as exc:
-                    return to_json_response(exc)
-                request.sa_login_id = result.login_id
-                request.sa_token = result.token
-                set_current(result.token, result.login_id)
-                try:
+                # 管道在当前协程中绑定身份；校验失败、异常和正常返回都要还原。
+                with sa_token_context(None):
+                    try:
+                        result = await run_auth_flow(ctx, get_manager(), rule_factory())
+                    except SaTokenException as exc:
+                        return to_json_response(exc)
+                    request.sa_login_id = result.login_id
+                    request.sa_token = result.token
                     return await view(request, *args, **kwargs)
-                finally:
-                    clear_current()
 
             return async_wrapper  # type: ignore[return-value]
 

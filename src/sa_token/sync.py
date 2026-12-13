@@ -118,6 +118,7 @@ class StpUtilSync:
         *,
         device: str | None = None,
         timeout: int | None = None,
+        active_timeout: int | None = None,
         tag: str | None = None,
         extra: dict[str, Any] | None = None,
         token_value: str | None = None,
@@ -127,6 +128,7 @@ class StpUtilSync:
                 login_id,
                 device=device,
                 timeout=timeout,
+                active_timeout=active_timeout,
                 tag=tag,
                 extra=extra,
                 token_value=token_value,
@@ -139,9 +141,15 @@ class StpUtilSync:
         *,
         device: str | None = None,
         timeout: int | None = None,
+        active_timeout: int | None = None,
+        tag: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> LoginTokenPair:
         return run_sync(
-            StpUtil.login_with_refresh(login_id, device=device, timeout=timeout)
+            StpUtil.login_with_refresh(
+                login_id, device=device, timeout=timeout, active_timeout=active_timeout,
+                tag=tag, extra=extra,
+            )
         )
 
     @staticmethod
@@ -167,6 +175,14 @@ class StpUtilSync:
     @staticmethod
     def replaced(login_id: Any, *, device: str | None = None) -> None:
         run_sync(StpUtil.replaced(login_id, device=device))
+
+    @staticmethod
+    def replaced_by_token(token: str | None = None) -> None:
+        run_sync(StpUtil.replaced_by_token(token))
+
+    @staticmethod
+    def is_login_by_login_id(login_id: Any, *, device: str | None = None) -> bool:
+        return run_sync(StpUtil.is_login_by_login_id(login_id, device=device))
 
     @staticmethod
     def is_login(token: str | None = None) -> bool:
@@ -201,12 +217,56 @@ class StpUtilSync:
         return run_sync(StpUtil.get_offline_reason(token))
 
     @staticmethod
+    def renew_timeout(token: str, timeout: int) -> bool:
+        return run_sync(StpUtil.renew_timeout(token, timeout))
+
+    @staticmethod
+    def get_token_timeout(token: str | None = None) -> int:
+        return run_sync(StpUtil.get_token_timeout(token))
+
+    @staticmethod
+    def get_token_active_timeout(token: str | None = None) -> int:
+        return run_sync(StpUtil.get_token_active_timeout(token))
+
+    @staticmethod
+    def get_token_last_active_time(token: str | None = None) -> int | None:
+        return run_sync(StpUtil.get_token_last_active_time(token))
+
+    @staticmethod
+    def get_session_timeout(login_id: Any) -> int:
+        return run_sync(StpUtil.get_session_timeout(login_id))
+
+    @staticmethod
+    def get_token_session_timeout(token: str | None = None) -> int:
+        return run_sync(StpUtil.get_token_session_timeout(token))
+
+    @staticmethod
     def get_permissions(login_id: Any) -> list[str]:
         return run_sync(StpUtil.get_permissions(login_id))
 
     @staticmethod
     def set_permissions(login_id: Any, permissions: list[str]) -> None:
         run_sync(StpUtil.set_permissions(login_id, permissions))
+
+    @staticmethod
+    def add_permission(login_id: Any, permission: str) -> None:
+        run_sync(StpUtil.add_permission(login_id, permission))
+
+    @staticmethod
+    def remove_permission(login_id: Any, permission: str) -> None:
+        run_sync(StpUtil.remove_permission(login_id, permission))
+
+    @staticmethod
+    def clear_permissions(login_id: Any) -> None:
+        run_sync(StpUtil.clear_permissions(login_id))
+
+    @staticmethod
+    def has_permissions_and(login_id: Any, permissions: list[str]) -> bool:
+        return run_sync(StpUtil.has_permissions_and(login_id, permissions))
+
+    @staticmethod
+    def has_permissions_or(login_id: Any, permissions: list[str]) -> bool:
+        return run_sync(StpUtil.has_permissions_or(login_id, permissions))
 
     @staticmethod
     def has_permission(login_id: Any, permission: str) -> bool:
@@ -230,6 +290,26 @@ class StpUtilSync:
         run_sync(StpUtil.set_roles(login_id, roles))
 
     @staticmethod
+    def add_role(login_id: Any, role: str) -> None:
+        run_sync(StpUtil.add_role(login_id, role))
+
+    @staticmethod
+    def remove_role(login_id: Any, role: str) -> None:
+        run_sync(StpUtil.remove_role(login_id, role))
+
+    @staticmethod
+    def clear_roles(login_id: Any) -> None:
+        run_sync(StpUtil.clear_roles(login_id))
+
+    @staticmethod
+    def has_roles_and(login_id: Any, roles: list[str]) -> bool:
+        return run_sync(StpUtil.has_roles_and(login_id, roles))
+
+    @staticmethod
+    def has_roles_or(login_id: Any, roles: list[str]) -> bool:
+        return run_sync(StpUtil.has_roles_or(login_id, roles))
+
+    @staticmethod
     def has_role(login_id: Any, role: str) -> bool:
         return run_sync(StpUtil.has_role(login_id, role))
 
@@ -246,6 +326,10 @@ class StpUtilSync:
         return run_sync(StpUtil.get_token_session(token))
 
     @staticmethod
+    def delete_session(login_id: Any) -> None:
+        run_sync(StpUtil.delete_session(login_id))
+
+    @staticmethod
     def disable(login_id: Any, seconds: int, *, service: str = "login", level: int = 1) -> None:
         run_sync(StpUtil.disable(login_id, seconds, service=service, level=level))
 
@@ -256,6 +340,18 @@ class StpUtilSync:
     @staticmethod
     def is_disable(login_id: Any, *, service: str = "login", level: int = 1) -> bool:
         return run_sync(StpUtil.is_disable(login_id, service=service, level=level))
+
+    @staticmethod
+    def get_disable_time(login_id: Any, *, service: str = "login") -> int:
+        return run_sync(StpUtil.get_disable_time(login_id, service=service))
+
+    @staticmethod
+    def get_disable_level(login_id: Any, *, service: str = "login") -> int:
+        return run_sync(StpUtil.get_disable_level(login_id, service=service))
+
+    @staticmethod
+    def check_disable(login_id: Any, *, service: str = "login", level: int = 1) -> None:
+        run_sync(StpUtil.check_disable(login_id, service=service, level=level))
 
     @staticmethod
     def open_safe(token: str, business: str, seconds: int) -> None:
@@ -270,8 +366,44 @@ class StpUtilSync:
         return run_sync(StpUtil.is_safe(token, business))
 
     @staticmethod
+    def close_safe(token: str, business: str) -> None:
+        run_sync(StpUtil.close_safe(token, business))
+
+    @staticmethod
+    def get_safe_time(token: str | None, business: str) -> int:
+        return run_sync(StpUtil.get_safe_time(token, business))
+
+    @staticmethod
     def get_terminal_list(login_id: Any, *, device: str | None = None) -> list[TerminalInfo]:
         return run_sync(StpUtil.get_terminal_list(login_id, device=device))
+
+    @staticmethod
+    def get_terminal_info(token: str | None = None) -> TerminalInfo | None:
+        return run_sync(StpUtil.get_terminal_info(token))
+
+    @staticmethod
+    def get_login_device_type(token: str | None = None) -> str | None:
+        return run_sync(StpUtil.get_login_device_type(token))
+
+    @staticmethod
+    def get_token_value_by_login_id(login_id: Any, *, device: str | None = None) -> str | None:
+        return run_sync(StpUtil.get_token_value_by_login_id(login_id, device=device))
+
+    @staticmethod
+    def get_token_value_list_by_login_id(login_id: Any, *, device: str | None = None) -> list[str]:
+        return run_sync(StpUtil.get_token_value_list_by_login_id(login_id, device=device))
+
+    @staticmethod
+    def search_token_value(keyword: str = "", *, start: int = 0, size: int = 100) -> list[str]:
+        return run_sync(StpUtil.search_token_value(keyword, start=start, size=size))
+
+    @staticmethod
+    def search_session(keyword: str = "", *, start: int = 0, size: int = 100) -> list[str]:
+        return run_sync(StpUtil.search_session(keyword, start=start, size=size))
+
+    @staticmethod
+    def search_token_session(keyword: str = "", *, start: int = 0, size: int = 100) -> list[str]:
+        return run_sync(StpUtil.search_token_session(keyword, start=start, size=size))
 
     @staticmethod
     def issue_nonce(subject: Any, *, purpose: str = "default") -> str:
@@ -287,11 +419,22 @@ class StpUtilSync:
         timeout: int,
         *,
         namespace: str = "default",
+        record_index: bool = False,
     ) -> str:
         return run_sync(
-            StpUtil.create_temp_token(value, timeout, namespace=namespace)
+            StpUtil.create_temp_token(
+                value, timeout, namespace=namespace, record_index=record_index
+            )
         )
+
+    @staticmethod
+    def parse_temp_token(token: str, *, namespace: str = "default") -> Any | None:
+        return run_sync(StpUtil.parse_temp_token(token, namespace=namespace))
 
     @staticmethod
     def consume_temp_token(token: str, *, namespace: str = "default") -> Any | None:
         return run_sync(StpUtil.consume_temp_token(token, namespace=namespace))
+
+    @staticmethod
+    def delete_temp_token(token: str, *, namespace: str = "default") -> bool:
+        return run_sync(StpUtil.delete_temp_token(token, namespace=namespace))

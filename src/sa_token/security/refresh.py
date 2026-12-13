@@ -41,6 +41,9 @@ class _RefreshRecord:
     generation: int
     created_at: int = field(default_factory=now_ms)
     state: str = "active"
+    timeout: int | None = None
+    active_timeout: int | None = None
+    tag: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
@@ -64,6 +67,7 @@ class _FamilyRecord:
     access_tokens: list[str] = field(default_factory=list)
     refresh_tokens: list[str] = field(default_factory=list)
     revoked: bool = False
+    device: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
@@ -125,6 +129,10 @@ class RefreshTokenManager:
         family_id: str | None = None,
         generation: int = 0,
     ) -> LoginTokenPair:
+        logic = self._manager.stp(login_type)
+        info = await logic.get_token_info(access_token)
+        if info is None or info.is_offline or info.login_id != login_id:
+            raise SecurityException("INVALID_ACCESS_TOKEN", "签发 refresh 时登录态已失效")
         resolved_family = family_id or secrets.token_urlsafe(24)
         for _ in range(12):
             refresh_token = f"refresh_{secrets.token_urlsafe(36)}"
@@ -133,9 +141,12 @@ class RefreshTokenManager:
                 access_token=access_token,
                 login_id=login_id,
                 login_type=login_type,
-                device=device,
+                device=info.device,
                 family_id=resolved_family,
                 generation=generation,
+                timeout=info.timeout,
+                active_timeout=info.active_timeout,
+                tag=info.tag,
             )
             if await self._storage.set_if_absent(
                 self._refresh_key(refresh_token),
@@ -156,11 +167,10 @@ class RefreshTokenManager:
             )
             raise
         await self._bind_access_index(access_token, refresh_token)
-        access_timeout = self._manager.config.timeout
         return LoginTokenPair(
             access_token=access_token,
             refresh_token=refresh_token,
-            expires_in=access_timeout,
+            expires_in=await logic.get_token_timeout(access_token),
             refresh_expires_in=self._manager.config.refresh_token_timeout,
         )
 
@@ -205,7 +215,9 @@ class RefreshTokenManager:
             new_access = await logic.login(
                 record.login_id,
                 device=record.device,
-                timeout=self._manager.config.timeout,
+                timeout=record.timeout,
+                active_timeout=record.active_timeout,
+                tag=record.tag,
             )
             if not self._manager.config.refresh_token_rotate:
                 active_record = _RefreshRecord(
@@ -229,12 +241,13 @@ class RefreshTokenManager:
                         login_type=record.login_type,
                     )
                 await self._update_family(record.family_id, active_record)
+                await self._add_user_family(record.login_type, record.login_id, record.family_id)
                 await self._storage.delete(self._access_index_key(record.access_token))
                 await self._bind_access_index(new_access, refresh_token)
                 return LoginTokenPair(
                     access_token=new_access,
                     refresh_token=refresh_token,
-                    expires_in=self._manager.config.timeout,
+                    expires_in=await logic.get_token_timeout(new_access),
                     refresh_expires_in=self._manager.config.refresh_token_timeout,
                 )
             return await self.issue(
@@ -270,7 +283,7 @@ class RefreshTokenManager:
         )
         return True
 
-    async def revoke_for_access(self, access_token: str) -> None:
+    async def revoke_for_access(self, access_token: str, *, login_type: str | None = None) -> None:
         index_key = self._access_index_key(access_token)
         refresh_token = await self._storage.get(index_key)
         if refresh_token:
@@ -278,8 +291,14 @@ class RefreshTokenManager:
             raw = await self._storage.get(key)
             record = _RefreshRecord.from_json(raw) if raw else None
             if record is not None and record.access_token == access_token:
-                await self._storage.delete(key)
-        await self._storage.delete(index_key)
+                if login_type is not None and login_type != record.login_type:
+                    return
+                await self.revoke_all_for_login(
+                    record.login_type, record.login_id,
+                    logout_access=False, access_token=access_token,
+                )
+                await self._storage.compare_and_delete(key, raw)
+            await self._storage.compare_and_delete(index_key, refresh_token)
 
     async def revoke_all_for_login(
         self,
@@ -287,13 +306,36 @@ class RefreshTokenManager:
         login_id: str,
         *,
         logout_access: bool = True,
+        device: str | None = None,
+        access_token: str | None = None,
     ) -> None:
+        """按账号、设备或单一 access 筛选，覆盖同一终端对应的多个 family。"""
         raw = await self._storage.get(self._user_index_key(login_type, login_id))
         families = json.loads(raw) if raw else []
         if isinstance(families, list):
             for family_id in families:
+                if device is not None or access_token is not None:
+                    payload = await self._storage.get(self._family_key(family_id))
+                    family = _FamilyRecord.from_json(payload) if payload else None
+                    if family is None:
+                        continue
+                    if access_token is not None and access_token not in family.access_tokens:
+                        continue
+                    if device is not None and await self._family_device(family) != device:
+                        continue
                 await self.revoke_family(str(family_id), logout_access=logout_access)
-        await self._storage.delete(self._user_index_key(login_type, login_id))
+        # revoke_family 已通过 CAS 逐项摘除，不能清除其他设备或并发新登录的索引。
+
+    async def _family_device(self, family: _FamilyRecord) -> str | None:
+        if family.device is not None:
+            return family.device
+        # 兼容尚未在 family 中记录设备类型的旧数据。
+        for token in reversed(family.refresh_tokens):
+            raw = await self._storage.get(self._refresh_key(token))
+            record = _RefreshRecord.from_json(raw) if raw else None
+            if record is not None:
+                return record.device
+        return None
 
     async def revoke_family(self, family_id: str, *, logout_access: bool = True) -> None:
         """吊销整个 token family。
@@ -395,7 +437,7 @@ class RefreshTokenManager:
         for attempt in range(12):
             raw = await self._storage.get(key)
             if raw is None:
-                family = _FamilyRecord(record.login_id, record.login_type)
+                family = _FamilyRecord(record.login_id, record.login_type, device=record.device)
                 family.access_tokens.append(record.access_token)
                 family.refresh_tokens.append(record.refresh_token)
                 if await self._storage.set_if_absent(
@@ -407,6 +449,7 @@ class RefreshTokenManager:
             family = _FamilyRecord.from_json(raw)
             if family is None or family.revoked:
                 raise SecurityException("REFRESH_FAMILY_REVOKED", "token family 已被吊销")
+            family.device = record.device
             await self._prune_family(family)
             if record.access_token not in family.access_tokens:
                 family.access_tokens.append(record.access_token)
@@ -427,9 +470,9 @@ class RefreshTokenManager:
         for attempt in range(12):
             raw = await self._storage.get(key)
             families = json.loads(raw) if raw else []
-            if family_id in families:
-                return
-            families.append(family_id)
+            # 轮转时 family 与用户索引必须一起续期。
+            if family_id not in families:
+                families.append(family_id)
             new_raw = json.dumps(families, separators=(",", ":"))
             if raw is None:
                 if await self._storage.set_if_absent(

@@ -6,6 +6,7 @@ Session 对象本身是「远端数据的把手」，每次写操作都会落存
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .exception import SaTokenException
@@ -35,11 +36,13 @@ class SaSession:
         timeout: int | None,
         *,
         loaded_raw: str | None = None,
+        resolve_ttl: Callable[[SessionData], Awaitable[int | None]] | None = None,
     ) -> None:
         self._storage = storage
         self._key = key
         self._data = data
         self._timeout = timeout
+        self._resolve_ttl = resolve_ttl
         self._loaded_raw = loaded_raw
         self._base = SessionData.from_json(loaded_raw) if loaded_raw else None
 
@@ -115,26 +118,27 @@ class SaSession:
         """当前在线终端的副本。修改这份列表不会写入存储。"""
         return list(self._data.terminal_list)
 
-    async def save(self) -> None:
+    async def _try_save(self, *, drop_if_empty: bool = False) -> bool:
+        """仅提交一次。登录策略遇到冲突须重新决策，不能直接合并终端列表。"""
+        if drop_if_empty and not self._data.terminal_list and self._loaded_raw is not None:
+            return await self._storage.compare_and_delete(self._key, self._loaded_raw)
+        ttl = await self._resolve_ttl(self._data) if self._resolve_ttl else self._timeout
         payload = self._data.to_json()
+        if self._loaded_raw is None:
+            updated = await self._storage.set_if_absent(self._key, payload, ttl)
+        else:
+            updated = await self._storage.compare_and_set(
+                self._key, self._loaded_raw, payload, ttl
+            )
+        if updated:
+            self._loaded_raw = payload
+            self._base = SessionData.from_json(payload)
+        return updated
+
+    async def save(self, *, drop_if_empty: bool = False) -> None:
         for _ in range(12):
-            if self._loaded_raw is None:
-                created = await self._storage.set_if_absent(self._key, payload, self._timeout)
-                if created:
-                    self._loaded_raw = payload
-                    self._base = SessionData.from_json(payload)
-                    return
-            else:
-                updated = await self._storage.compare_and_set(
-                    self._key,
-                    self._loaded_raw,
-                    payload,
-                    self._timeout,
-                )
-                if updated:
-                    self._loaded_raw = payload
-                    self._base = SessionData.from_json(payload)
-                    return
+            if await self._try_save(drop_if_empty=drop_if_empty):
+                return
             current = await self._storage.get(self._key)
             if current is None:
                 return
@@ -143,7 +147,7 @@ class SaSession:
                 return
             self._data = merged
             self._loaded_raw = current
-            payload = self._data.to_json()
+            self._base = SessionData.from_json(current)
         raise SaTokenException("会话并发更新失败")
 
     def _merge(self, current_raw: str) -> SessionData | None:
@@ -156,7 +160,7 @@ class SaSession:
             data.update(self._data.data)
         else:
             for key, value in self._data.data.items():
-                if base.data.get(key) != value:
+                if base.data.get(key, _MISSING) != value:
                     data[key] = value
             for key in base.data:
                 if key not in self._data.data:

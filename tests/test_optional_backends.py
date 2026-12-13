@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
-from sa_token import NotLoginException, NotLoginType, SaToken
+from sa_token import NotLoginException, NotLoginType, SaToken, SecurityException
 from sa_token.storage import MemoryStorage
 
 # ------------------------------------------------------------------ JWT
@@ -190,3 +192,20 @@ async def test_full_auth_flow_on_redis(redis_storage) -> None:
         assert excinfo.value.type is NotLoginType.KICK_OUT
     finally:
         clear_manager()
+
+
+async def test_two_managers_share_one_terminal_on_redis(redis_storage) -> None:
+    builder = SaToken.builder().storage(redis_storage).print_banner(False).timeout(60)
+    first, second = builder.build(), builder.build()
+    web, other = await asyncio.gather(
+        first.stp().login("u", device="web", timeout=600),
+        second.stp().login("u", device="web", timeout=600),
+    )
+    assert web == other
+    app = await second.stp().login_with_refresh("u", device="app", timeout=120)
+    assert 115 <= app.expires_in <= 120
+    assert await first.stp().get_session_timeout("u") > 500
+    await first.stp().kickout("u", device="app")
+    with pytest.raises(SecurityException):
+        await second.refresh_tokens.refresh(app.refresh_token)
+    assert await second.stp().search_token_value() == [web]

@@ -119,10 +119,15 @@ class SaTokenConfig:
             raise ValueError(f"overflow_logout_mode 非法：{self.overflow_logout_mode!r}")
         if self.replaced_range not in get_args(ReplacedRange):
             raise ValueError(f"replaced_range 非法：{self.replaced_range!r}")
-        for name in ("timeout", "active_timeout", "offline_record_timeout", "perm_cache_timeout"):
+        for name in (
+            "timeout", "active_timeout", "offline_record_timeout",
+            "perm_cache_timeout", "refresh_token_timeout",
+        ):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < NEVER_EXPIRE:
                 raise ValueError(f"{name} 非法：{value!r}")
+            if name in ("timeout", "refresh_token_timeout") and value == 0:
+                raise ValueError(f"{name} 必须为正整数或 -1")
 
     @classmethod
     def from_dict(cls, values: dict[str, Any], *, strict: bool = False) -> SaTokenConfig:

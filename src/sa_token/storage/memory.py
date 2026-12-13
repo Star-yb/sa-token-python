@@ -85,6 +85,8 @@ class MemoryStorage:
             return max(0, int(round(entry.expire_at - now)))
 
     async def set_if_absent(self, key: str, value: str, ttl: int | None = None) -> bool:
+        if ttl is not None and ttl <= 0 and ttl != TTL_NEVER_EXPIRE:
+            return False
         async with self._lock:
             if self._get_unlocked(key) is not None:
                 return False

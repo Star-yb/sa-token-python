@@ -146,6 +146,10 @@ login_id = StpUtilSync.check_login(token)
 
 已经在事件循环里时不要调用 `StpUtilSync`，会明确报错，请直接 `await StpUtil.xxx()`。
 
+`StpUtil` 的异步方法在 `StpUtilSync` 中都有同名、同参数的入口。两者返回的
+`SaSession` 是同一个异步对象；同步代码读写会话时使用 `run_sync(session.set("name", "alice"))`
+（从 `sa_token.sync` 导入 `run_sync`）。
+
 ---
 
 ## 核心 API
@@ -169,8 +173,31 @@ await StpUtil.logout_by_token(token)
 await StpUtil.kickout(1000)               # 下次请求 type=KICK_OUT
 await StpUtil.kickout_by_token(token)      # 只踢指定终端，保留原因
 await StpUtil.replaced(1000)              # 下次请求 type=BE_REPLACED
+await StpUtil.replaced_by_token(token)    # 只顶掉指定终端
 await StpUtil.get_offline_reason(token)
 ```
+
+### 有效期与活跃时间
+
+```python
+SaToken.builder().storage(MemoryStorage()).set_option(dynamic_active_timeout=True).build()
+token = await StpUtil.login(1000, device="web", timeout=7200, active_timeout=900)
+
+await StpUtil.get_token_timeout(token)           # Token 剩余秒数
+await StpUtil.get_token_active_timeout(token)    # 距离冻结的秒数
+await StpUtil.get_token_last_active_time(token)  # Unix 毫秒时间戳，未跟踪或无效时为 None
+await StpUtil.get_session_timeout(1000)          # 账号 Session
+await StpUtil.get_token_session_timeout(token)   # 不会自动创建 Token-Session
+await StpUtil.renew_timeout(token, 3600)         # 成功返回 True，不重置最后活跃时间
+```
+
+上述时间查询不续期、不绑定当前用户。剩余秒数为 `-1` 表示永久或未启用活跃限制，
+`-2` 表示记录不存在或对应登录已失效。`timeout` 仅接受正整数秒或 `-1`。
+`auto_renew=False` 只关闭有效期自动延长；正常访问仍会更新已启用的活跃时间。
+
+`login_with_refresh` 同样接受 `timeout`、`active_timeout` 和 `tag`。刷新时沿用登录时的
+这三项设置，`expires_in` 返回实际剩余秒数。同设备共享已有 Token 时沿用已有配置。
+按 `device` 登出、踢人或顶号也会撤销该设备的登录刷新令牌，不影响其他设备。
 
 ### Nonce / Temp Token
 
@@ -220,17 +247,26 @@ await StpUtil.untie(1000)
 
 await StpUtil.open_safe(token, "pay", 300)
 await StpUtil.check_safe(token, "pay")
+await StpUtil.get_safe_time(token, "pay")  # 二级认证窗口剩余秒数
 await StpUtil.close_safe(token, "pay")
 ```
 
 ### 多端查询
 
 ```python
+await StpUtil.is_login_by_login_id(1000, device="web")
 await StpUtil.get_terminal_list(1000)
+await StpUtil.get_terminal_info(token)
+await StpUtil.get_login_device_type(token)
+await StpUtil.get_token_value_by_login_id(1000, device="web")  # 最后登录的有效终端
 await StpUtil.get_token_value_list_by_login_id(1000, device="web")
 await StpUtil.search_token_value("abc")     # 管理端扫描，不要放进热路径
 await StpUtil.search_session("user")        # 扫描 Account-Session ID
+await StpUtil.search_token_session("abc")   # 只返回已创建的有效 Token-Session ID
 ```
+
+终端查询和 Token 扫描排除过期、冻结及已下线的记录。Token 和 Token-Session ID
+属于敏感数据，查询结果不要直接发送给前端或写入日志。
 
 ---
 
@@ -253,7 +289,8 @@ SaToken.builder() \
 | `token_name` | `Authorization` | Header / Cookie / Query 键名 |
 | `timeout` | `2592000` | token 有效秒数，`-1` 永久 |
 | `active_timeout` | `-1` | 活跃超时，超时未访问则冻结 |
-| `auto_renew` | `True` | 校验成功后续期 |
+| `dynamic_active_timeout` | `False` | 允许登录时单独设置活跃超时 |
+| `auto_renew` | `True` | 校验成功且剩余时间不超过一半时续期 |
 | `token_style` | `uuid` | 生成风格 |
 | `token_prefix` | `Bearer ` | 读取时剥离，不带前缀也接受 |
 | `is_concurrent` | `True` | 是否允许多端同时在线 |
@@ -273,7 +310,7 @@ Token 读取顺序全局唯一：**Header → Authorization 兜底 → Cookie �
 
 | `is_concurrent` | `is_share` | 行为 |
 | --- | --- | --- |
-| `False` | 忽略 | 新登录顶掉旧登录（银行 App） |
+| `False` | 忽略 | 默认顶掉同设备类型旧登录；`replaced_range="all_device"` 顶掉所有设备 |
 | `True` | `True` | 同设备类型复用同一 token |
 | `True` | `False` | 每端独立 token，互不影响 |
 
@@ -440,7 +477,8 @@ def delete_order(order_id):
 
 Django 自带 `django.contrib.auth`（Session + User 模型）。本库**不是**去替换它，而是给 **纯 API / DRF** 项目提供与 FastAPI、Flask 一致的 Token 鉴权。模板站点继续用 Django Auth 即可。
 
-使用 Django 适配前请自行安装 Django：`pip install django`。Django 是同步 WSGI，一律走 `StpUtilSync`。
+使用 Django 适配前请自行安装 Django：`pip install django`。同步视图使用 `StpUtilSync`，
+异步视图使用 `await StpUtil.xxx()`；鉴权装饰器支持两者，中间件本身为同步实现。
 
 ### 1. 启动时初始化
 

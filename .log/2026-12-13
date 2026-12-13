@@ -1,0 +1,6 @@
+2026-12-13
+
+- 对照 Java Sa-Token 的 StpUtil，补充有效期、活跃时间、终端、按 Token 顶号和二级认证时间查询，统一异步与同步门面。
+- 修复并发登录时的共享、顶号和数量上限处理，过滤过期终端，修正多端 Session 续期、按设备下线及登录刷新参数传递。
+- 统一内存与 Redis 的立即过期占位语义，补充超时配置校验，修正 Django 装饰器上下文还原并将 Django 纳入 CI。
+- 更新 README 和回归测试。在 uv 隔离环境使用 Python 3.12.9 验证：254 项通过，1 条第三方弃用警告；Ruff 与 git diff --check 通过。Redis 使用 fakeredis 模拟。
